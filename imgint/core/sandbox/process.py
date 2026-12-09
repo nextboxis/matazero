@@ -23,10 +23,8 @@ class SandboxRunner:
         "PROXY", "COOKIE", "SESSION", "PRIVATE",
     )
     _ALLOWED_ENV_KEYS = frozenset({
-        "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
-        "TEMP", "TMP", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
-        "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
-        "VIRTUAL_ENV", "CONDA_PREFIX",
+        "PATH", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP",
+        "PATHEXT", "LANG", "LC_ALL", "LC_CTYPE", "HOME", "USERPROFILE",
     })
 
     @classmethod
@@ -41,11 +39,12 @@ class SandboxRunner:
                 continue
             env[k] = v
 
-        env["PYTHONPATH"] = repo_root
+        env["PYTHONPATH"] = str(repo_root)
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONNOUSERSITE"] = "1"
         env["PYTHONSAFEPATH"] = "1"
         env["NO_PROXY"] = "*"
+        env["no_proxy"] = "*"
         return env
 
     @classmethod

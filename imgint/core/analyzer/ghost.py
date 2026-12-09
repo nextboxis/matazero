@@ -31,7 +31,7 @@ class JpegGhostDetector:
             "grid_aligned": False,
         }
 
-        if not qualities:
+        if qualities is None:
             qualities = DEFAULT_GHOST_QUALITIES
         qualities = [int(q) for q in qualities if 1 <= int(q) <= 95]
         if not qualities:

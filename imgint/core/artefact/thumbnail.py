@@ -24,6 +24,11 @@ class ThumbnailExtractor:
     @staticmethod
     def extract_from_exif_block(block: MetadataBlock) -> Optional[ExtractedThumbnail]:
         data = block.raw_bytes
+        tiff_base_offset = 0
+        if data.startswith(b"Exif\x00\x00"):
+            data = data[6:]
+            tiff_base_offset = 6
+
         size = len(data)
         if size < 8:
             return None
@@ -77,13 +82,14 @@ class ThumbnailExtractor:
                 thumb_len = resolved_val
 
         if thumb_offset is not None and thumb_len is not None and thumb_len > 0:
-            if thumb_offset + thumb_len <= size:
+            if thumb_offset >= 0 and thumb_offset + thumb_len <= size:
                 thumb_bytes = data[thumb_offset : thumb_offset + thumb_len]
+                fmt = "JPEG" if thumb_bytes.startswith(b"\xFF\xD8") else "UNKNOWN"
                 return ExtractedThumbnail(
                     data=thumb_bytes,
-                    offset=block.offset + thumb_offset,
+                    offset=block.offset + tiff_base_offset + thumb_offset,
                     length=thumb_len,
-                    format_type="JPEG",
+                    format_type=fmt,
                 )
 
         return None

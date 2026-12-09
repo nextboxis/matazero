@@ -4,9 +4,10 @@ from __future__ import annotations
 import math
 from collections import Counter
 from dataclasses import dataclass
-from typing import Optional
+from typing import Optional, Union
 from imgint.core.model.finding import Finding, Confidence, Provenance
 from imgint.core.model.record import StructuralUnit
+from imgint.core.source.reader import BoundedReader
 
 
 @dataclass
@@ -21,14 +22,71 @@ class TrailingDataInfo:
 class TrailingDataExtractor:
     """Analyzes trailing bytes appended past image datastream boundaries (FFD9 / IEND)."""
 
+    MAX_ENTROPY_SAMPLE_BYTES = 2 * 1024 * 1024
+
     @staticmethod
-    def analyze(trailing_unit: StructuralUnit, full_data: bytes) -> TrailingDataInfo:
-        offset = max(0, trailing_unit.offset)
-        length = max(0, trailing_unit.length)
-        if offset >= len(full_data):
-            raw_slice = trailing_unit.payload or b""
+    def analyze(
+        trailing_unit: Union[StructuralUnit, BoundedReader],
+        full_data: Union[bytes, BoundedReader, StructuralUnit],
+        max_sample_bytes: int = MAX_ENTROPY_SAMPLE_BYTES,
+    ) -> TrailingDataInfo:
+        if isinstance(trailing_unit, BoundedReader) and isinstance(full_data, StructuralUnit):
+            source: Union[bytes, BoundedReader] = trailing_unit
+            unit = full_data
         else:
-            raw_slice = full_data[offset : min(len(full_data), offset + length)]
+            unit = trailing_unit  # type: ignore[assignment]
+            source = full_data  # type: ignore[assignment]
+
+        offset = max(0, unit.offset)
+        length = max(0, unit.length)
+
+        if isinstance(source, BoundedReader):
+            available = max(0, source.size - offset)
+            actual_len = min(length, available)
+            sample_target = min(actual_len, max_sample_bytes)
+            chunk_size = max(1, min(source.max_read_size, 1024 * 1024))
+
+            counts: Counter[int] = Counter()
+            header_sample = bytearray()
+            pos = offset
+            remaining = sample_target
+            total_sampled = 0
+
+            while remaining > 0:
+                to_read = min(remaining, chunk_size)
+                chunk = source.read_bytes(pos, to_read)
+                counts.update(chunk)
+                if len(header_sample) < 256:
+                    header_sample.extend(chunk[: 256 - len(header_sample)])
+                pos += to_read
+                remaining -= to_read
+                total_sampled += len(chunk)
+
+            if total_sampled == 0:
+                raw_fallback = unit.payload or b""
+                entropy = TrailingDataExtractor.compute_shannon_entropy(raw_fallback)
+                sample_bytes = raw_fallback
+            else:
+                entropy = 0.0
+                for count in counts.values():
+                    p = count / total_sampled
+                    entropy -= p * math.log2(p)
+                sample_bytes = bytes(header_sample)
+
+            payload_type = TrailingDataExtractor.sniff_payload_type(sample_bytes, entropy)
+            preview = sample_bytes[:32].hex(" ").upper()
+            return TrailingDataInfo(
+                offset=offset,
+                length=length,
+                shannon_entropy=round(entropy, 3),
+                detected_payload_type=payload_type,
+                preview_hex=preview,
+            )
+
+        if offset >= len(source):
+            raw_slice = unit.payload or b""
+        else:
+            raw_slice = source[offset : min(len(source), offset + min(length, max_sample_bytes))]
 
         entropy = TrailingDataExtractor.compute_shannon_entropy(raw_slice)
         payload_type = TrailingDataExtractor.sniff_payload_type(raw_slice, entropy)

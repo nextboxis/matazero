@@ -59,8 +59,8 @@ class DiffRenderer:
 
         if result.pixel_diff:
             px = result.pixel_diff
-            alt_s = f"{px.get('altered_pixels_count', 0):,} ({px.get('altered_pixels_pct', 0)}%)"
-            ssim_s = f"SSIM: {px.get('estimated_ssim', 1.0)} | MSE: {px.get('mean_squared_error', 0)}"
+            alt_s = markup_escape(f"{px.get('altered_pixels_count', 0):,} ({px.get('altered_pixels_pct', 0)}%)")
+            ssim_s = markup_escape(f"SSIM: {px.get('estimated_ssim', 1.0)} | MSE: {px.get('mean_squared_error', 0)}")
             metrics_table.add_row("Altered Pixels", alt_s, ssim_s)
 
         console.print(metrics_table)
@@ -76,11 +76,14 @@ class DiffRenderer:
             meta_table.add_column("Image B Value", style="green")
 
             for item in m_diff.added:
-                meta_table.add_row("[green]+ ADDED[/green]", markup_escape(str(item["field"])), "-", markup_escape(str(item["value"])[:45]))
+                label = f"{item['standard']}:{item['field']}" if item.get("standard") else str(item["field"])
+                meta_table.add_row("[green]+ ADDED[/green]", markup_escape(label), "-", markup_escape(str(item["value"])[:45]))
             for item in m_diff.removed:
-                meta_table.add_row("[red]- REMOVED[/red]", markup_escape(str(item["field"])), markup_escape(str(item["value"])[:45]), "-")
+                label = f"{item['standard']}:{item['field']}" if item.get("standard") else str(item["field"])
+                meta_table.add_row("[red]- REMOVED[/red]", markup_escape(label), markup_escape(str(item["value"])[:45]), "-")
             for item in m_diff.modified:
-                meta_table.add_row("[yellow]~ MODIFIED[/yellow]", markup_escape(str(item["field"])), markup_escape(str(item["value_a"])[:35]), markup_escape(str(item["value_b"])[:35]))
+                label = f"{item['standard']}:{item['field']}" if item.get("standard") else str(item["field"])
+                meta_table.add_row("[yellow]~ MODIFIED[/yellow]", markup_escape(label), markup_escape(str(item["value_a"])[:35]), markup_escape(str(item["value_b"])[:35]))
 
             console.print(meta_table)
         else:

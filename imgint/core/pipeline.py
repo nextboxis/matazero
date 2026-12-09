@@ -194,7 +194,15 @@ class AnalysisPipeline:
             )
             return None, [], []
 
-        units, blocks, container_diags = container_reader.read(reader)
+        try:
+            units, blocks, container_diags = container_reader.read(reader)
+        except Exception as e:
+            record.add_diagnostic(
+                level="error",
+                message=f"Container reader for {detected.format_name} failed: {e}",
+                source="container_reader",
+            )
+            return None, [], []
         record.structural_units = units
         record.metadata_blocks = blocks
         record.diagnostics.extend(container_diags)
@@ -209,7 +217,16 @@ class AnalysisPipeline:
             for block in blocks:
                 parser = self.standard_registry.get_parser(block.kind)
                 if parser:
-                    fields, findings, parse_diags = parser.parse(block)
+                    try:
+                        fields, findings, parse_diags = parser.parse(block)
+                    except Exception as e:
+                        record.add_diagnostic(
+                            level="warning",
+                            message=f"Metadata parser for {block.kind} failed: {e}",
+                            source=f"parser_{block.kind.lower()}",
+                            offset=block.offset,
+                        )
+                        continue
                     all_fields.extend(fields)
                     record.fields.extend(fields)
                     for f in findings:
@@ -314,22 +331,15 @@ class AnalysisPipeline:
         for u in units:
             if u.name == "TRAILING_DATA":
                 try:
-                    read_len = min(u.length, reader.max_read_size)
-                    slice_bytes = reader.read_bytes(u.offset, read_len) if read_len > 0 else b""
-                    rel_unit = StructuralUnit(
-                        name=u.name,
-                        offset=0,
-                        length=len(slice_bytes),
-                        data_offset=0,
-                        data_length=len(slice_bytes),
-                        description=u.description,
-                        payload=u.payload,
+                    trailing_info = TrailingDataExtractor.analyze(reader, u)
+                except Exception as e:
+                    record.add_diagnostic(
+                        level="warning",
+                        message=f"Trailing data analysis failed at offset 0x{u.offset:X}: {e}",
+                        source="trailing_data_extractor",
+                        offset=u.offset,
                     )
-                    trailing_info = TrailingDataExtractor.analyze(rel_unit, slice_bytes)
-                    trailing_info.offset = u.offset
-                    trailing_info.length = u.length
-                except Exception:
-                    trailing_info = TrailingDataExtractor.analyze(u, u.payload or b"")
+                    continue
                 record.add_finding(
                     Finding(
                         name="trailing_data_detected",
@@ -397,7 +407,7 @@ class AnalysisPipeline:
                                 source=skill.id,
                             )
 
-        if 7 in self.selected_tiers and self.ollama_model and (not self.scope or self.scope.is_analyzer_permitted("ollama_vision", 7)):
+        if 7 in self.selected_tiers and self.ollama_model and self.scope and self.scope.is_analyzer_permitted("ollama_vision", 7):
             try:
                 ai_findings, ai_diagnostics = OllamaVisionAnalyzer.analyze(ctx, self.ollama_model)
                 for f in ai_findings:
@@ -411,7 +421,7 @@ class AnalysisPipeline:
                 )
 
         # Tier 6 Crypto / Scrambler heuristic detection
-        if 6 in self.selected_tiers and (not self.scope or self.scope.is_analyzer_permitted("encryption_detector", 6)):
+        if 6 in self.selected_tiers and self.scope and self.scope.is_analyzer_permitted("encryption_detector", 6):
             try:
                 from imgint.core.crypto.detector import EncryptionDetector
                 enc_res = EncryptionDetector.analyze_file(ctx.file_path)

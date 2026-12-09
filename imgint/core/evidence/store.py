@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import stat
+import tempfile
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -49,15 +50,49 @@ class EvidenceStore:
     def _init_store(self) -> None:
         self.originals_dir.mkdir(parents=True, exist_ok=True)
         self.working_dir.mkdir(parents=True, exist_ok=True)
+        originals_resolved = self.originals_dir.resolve()
         if self.manifest_path.exists():
+            if self.manifest_path.is_symlink():
+                raise EvidenceCustodyError(f"Symlink detected for manifest path: {self.manifest_path}")
             try:
                 with open(self.manifest_path, "r", encoding="utf-8") as f:
                     data = json.load(f)
-                    for item in data.get("items", []):
-                        ev = IngestedEvidence(**item)
-                        self.items[ev.sha256] = ev
+                if not isinstance(data, dict) or not isinstance(data.get("items", []), list):
+                    raise ValueError("Invalid manifest structure")
+                for item in data.get("items", []):
+                    ev = IngestedEvidence(**item)
+                    orig_p = Path(ev.stored_original_path)
+                    if orig_p.is_symlink():
+                        raise EvidenceCustodyError(
+                            f"Manifest references symlink original path: {orig_p}"
+                        )
+                    if not orig_p.resolve().is_relative_to(originals_resolved):
+                        raise EvidenceCustodyError(
+                            f"Manifest stored_original_path escapes originals directory: {orig_p}"
+                        )
+                    self.items[ev.sha256] = ev
+            except EvidenceCustodyError:
+                raise
             except Exception as e:
-                logger.warning("Failed to parse evidence store manifest at %s: %s", self.manifest_path, e)
+                raise EvidenceCustodyError(
+                    f"Corrupt evidence store manifest at {self.manifest_path}: {e}"
+                ) from e
+
+    @staticmethod
+    def _set_readonly_owner(path: Path) -> None:
+        try:
+            mode = stat.S_IREAD if os.name == "nt" else 0o400
+            path.chmod(mode)
+        except Exception as e:
+            logger.debug("Could not set read-only permissions on %s: %s", path, e)
+
+    @staticmethod
+    def _set_readwrite_owner(path: Path) -> None:
+        try:
+            mode = (stat.S_IREAD | stat.S_IWRITE) if os.name == "nt" else 0o600
+            path.chmod(mode)
+        except Exception as e:
+            logger.debug("Could not set read-write permissions on %s: %s", path, e)
 
     @staticmethod
     def compute_sha256(file_path: str | Path) -> str:
@@ -71,26 +106,57 @@ class EvidenceStore:
         src = Path(source_path).resolve()
         if not src.exists():
             raise FileNotFoundError(f"Evidence file does not exist: {src}")
+        if not src.is_file():
+            raise ValueError(f"Evidence source is not a regular file: {src}")
 
-        file_hash = self.compute_sha256(src)
-        file_size = src.stat().st_size
         clean_suffix = re.sub(r"[^A-Za-z0-9.]", "", src.suffix or "")[:10]
         ext = clean_suffix if (clean_suffix.startswith(".") and len(clean_suffix) > 1) else ".bin"
         now_utc = datetime.now(timezone.utc).isoformat()
 
         with self._lock:
+            originals_resolved = self.originals_dir.resolve()
+            working_resolved = self.working_dir.resolve()
+
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=".ingest_", suffix=".tmp", dir=str(self.originals_dir)
+            )
+            tmp_path = Path(tmp_name)
+            hasher = hashlib.sha256()
+            file_size = 0
+            try:
+                with os.fdopen(tmp_fd, "wb") as wf:
+                    with open(src, "rb") as rf:
+                        while chunk := rf.read(65536):
+                            wf.write(chunk)
+                            hasher.update(chunk)
+                            file_size += len(chunk)
+                    wf.flush()
+                    os.fsync(wf.fileno())
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
+
+            file_hash = hasher.hexdigest()
             dest_original = self.originals_dir / f"{file_hash}{ext}"
             dest_working = self.working_dir / f"{file_hash}{ext}"
             if dest_original.is_symlink() or dest_working.is_symlink():
+                tmp_path.unlink(missing_ok=True)
                 raise EvidenceCustodyError("Symlink detected inside evidence store vault")
+            if (
+                not dest_original.resolve().is_relative_to(originals_resolved)
+                or not dest_working.resolve().is_relative_to(working_resolved)
+            ):
+                tmp_path.unlink(missing_ok=True)
+                raise EvidenceCustodyError("Destination path escapes evidence store vault")
 
             if not dest_original.exists():
-                shutil.copy2(src, dest_original)
-                try:
-                    dest_original.chmod(stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
-                except Exception as e:
-                    logger.debug("Could not set read-only permissions on %s: %s", dest_original, e)
+                os.replace(tmp_path, dest_original)
+                self._set_readonly_owner(dest_original)
             else:
+                tmp_path.unlink(missing_ok=True)
                 existing_hash = self.compute_sha256(dest_original)
                 if existing_hash != file_hash:
                     raise EvidenceCustodyError(
@@ -99,15 +165,24 @@ class EvidenceStore:
                     )
 
             if dest_working.exists():
-                try:
-                    dest_working.chmod(stat.S_IREAD | stat.S_IWRITE | stat.S_IRGRP | stat.S_IROTH)
-                except Exception as e:
-                    logger.debug("Could not reset write permissions on existing working copy %s: %s", dest_working, e)
-            shutil.copy2(src, dest_working)
+                self._set_readwrite_owner(dest_working)
+            w_tmp_fd, w_tmp_name = tempfile.mkstemp(
+                prefix=".work_", suffix=".tmp", dir=str(self.working_dir)
+            )
+            w_tmp_path = Path(w_tmp_name)
             try:
-                dest_working.chmod(stat.S_IREAD | stat.S_IWRITE | stat.S_IRGRP | stat.S_IROTH)
-            except Exception as e:
-                logger.debug("Could not set write permissions on working copy %s: %s", dest_working, e)
+                with os.fdopen(w_tmp_fd, "wb") as wf:
+                    with open(dest_original, "rb") as rf:
+                        shutil.copyfileobj(rf, wf, length=65536)
+                    wf.flush()
+                os.replace(w_tmp_path, dest_working)
+                self._set_readwrite_owner(dest_working)
+            except Exception:
+                try:
+                    w_tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
 
             ev = IngestedEvidence(
                 original_source_path=str(src),
@@ -124,10 +199,15 @@ class EvidenceStore:
 
     def verify_all_originals(self) -> None:
         """GR-2.3: Re-verifies all original file hashes. Raises EvidenceCustodyError on mismatch."""
+        originals_resolved = self.originals_dir.resolve()
         with self._lock:
             items_snapshot = list(self.items.items())
         for file_hash, ev in items_snapshot:
             orig_path = Path(ev.stored_original_path)
+            if orig_path.is_symlink() or not orig_path.resolve().is_relative_to(originals_resolved):
+                raise EvidenceCustodyError(
+                    f"Evidence custody failure: stored original path escapes vault or is symlink: {orig_path}"
+                )
             if not orig_path.exists():
                 raise EvidenceCustodyError(
                     f"Evidence custody failure: original file missing: {orig_path}"
@@ -141,6 +221,8 @@ class EvidenceStore:
 
     def _save_manifest(self) -> None:
         with self._lock:
+            if self.manifest_path.is_symlink():
+                raise EvidenceCustodyError(f"Symlink detected for manifest path: {self.manifest_path}")
             manifest_data = {
                 "version": __version__,
                 "updated_utc": datetime.now(timezone.utc).isoformat(),
@@ -157,7 +239,20 @@ class EvidenceStore:
                     for ev in self.items.values()
                 ],
             }
-            tmp_path = self.manifest_path.with_suffix(".json.tmp")
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(manifest_data, f, indent=2)
-            os.replace(tmp_path, self.manifest_path)
+            tmp_fd, tmp_name = tempfile.mkstemp(
+                prefix=".manifest_", suffix=".tmp", dir=str(self.root_dir)
+            )
+            tmp_path = Path(tmp_name)
+            try:
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                    json.dump(manifest_data, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, self.manifest_path)
+                self._set_readwrite_owner(self.manifest_path)
+            except Exception:
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise

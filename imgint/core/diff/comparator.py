@@ -150,18 +150,28 @@ class ForensicComparator:
 
     @classmethod
     def _diff_metadata(cls, rec_a: AnalysisRecord, rec_b: AnalysisRecord) -> MetadataDiff:
-        fields_a = {f.name: f.value for f in rec_a.fields}
-        fields_b = {f.name: f.value for f in rec_b.fields}
+        fields_a = {(f.standard, f.name): f.value for f in rec_a.fields}
+        fields_b = {(f.standard, f.name): f.value for f in rec_b.fields}
 
-        added = [{"field": k, "value": fields_b[k]} for k in fields_b if k not in fields_a]
-        removed = [{"field": k, "value": fields_a[k]} for k in fields_a if k not in fields_b]
+        added = [
+            {"standard": k[0], "field": k[1], "value": fields_b[k]}
+            for k in fields_b
+            if k not in fields_a
+        ]
+        removed = [
+            {"standard": k[0], "field": k[1], "value": fields_a[k]}
+            for k in fields_a
+            if k not in fields_b
+        ]
         modified = []
         identical = 0
 
         for k in fields_a:
             if k in fields_b:
                 if str(fields_a[k]) != str(fields_b[k]):
-                    modified.append({"field": k, "value_a": fields_a[k], "value_b": fields_b[k]})
+                    modified.append(
+                        {"standard": k[0], "field": k[1], "value_a": fields_a[k], "value_b": fields_b[k]}
+                    )
                 else:
                     identical += 1
 
@@ -219,15 +229,27 @@ class ForensicComparator:
             reasons.append("Image data streams are bitwise identical; differences are confined strictly to metadata headers/tags.")
             return "METADATA_ONLY_MODIFICATION", reasons
 
-        if pixel_diff and pixel_diff.get("identical_pixels"):
+        if pixel_diff and "error" not in pixel_diff and pixel_diff.get("identical_pixels"):
             reasons.append("Pixel values are 100% identical; differences exist only in container encapsulation, compression tables, or metadata.")
             return "CONTAINER_OR_RECOMPRESS_IDENTICAL_PIXELS", reasons
 
         if pixel_diff and "error" not in pixel_diff:
             altered_pct = pixel_diff.get("altered_pixels_pct", 0.0)
             ssim = pixel_diff.get("estimated_ssim", 0.0)
+            max_diff = pixel_diff.get("max_channel_diff")
 
-            if altered_pct <= 25.0 and ssim > 0.60:
+            is_recompress = (
+                ssim > 0.85
+                and (phash_dist is not None and phash_dist <= 10)
+                and (
+                    altered_pct > 25.0
+                    or (dqt_dist is not None and dqt_dist > 0 and (max_diff is None or max_diff <= 20))
+                )
+            )
+            if is_recompress:
+                reasons.append(f"Visually similar re-compression / re-encoding: SSIM is {ssim} and pHash Hamming distance is {phash_dist}.")
+                return "VISUALLY_SIMILAR_RECOMPRESSION", reasons
+            elif altered_pct <= 25.0 and ssim > 0.60:
                 reasons.append(f"Localized pixel alteration detected: {altered_pct}% of pixels differ (SSIM: {ssim}). Potential localized edit, watermark insertion, or splicing.")
                 return "LOCALIZED_TAMPERING_OR_EDIT", reasons
             elif ssim > 0.85 and (phash_dist is not None and phash_dist <= 10):

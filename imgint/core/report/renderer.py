@@ -16,6 +16,9 @@ class ReportRenderer:
         """Renders interactive standalone HTML evidence dossier."""
         if not records:
             return "<html><body><h1>No records</h1></body></html>"
+        if len(records) > 1:
+            from imgint.core.report.dossier import CaseDossierGenerator
+            return CaseDossierGenerator.generate_html(records)
         return HtmlReportRenderer.render_html(records[0])
 
     @staticmethod

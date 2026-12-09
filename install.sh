@@ -1,8 +1,8 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 # =============================================================================
 # matazero — Automated Cross-Platform Installer for Linux, Kali Linux & macOS
 # =============================================================================
-set -e
+set -euo pipefail
 
 CYAN='\033[0;36m'
 GREEN='\033[0;32m'
@@ -42,45 +42,71 @@ fi
 
 echo -e "${GREEN}[OK] Found Python $PY_VER${NC}"
 
-# Check Pip
-if ! python3 -m pip --version &> /dev/null; then
-    echo -e "${YELLOW}[!] pip not found. Installing pip...${NC}"
-    if command -v apt-get &> /dev/null; then
-        sudo apt-get update && sudo apt-get install -y python3-pip python3-venv
-    else
-        echo -e "${RED}[X] Please install python3-pip.${NC}"
-        exit 1
-    fi
-fi
-
 # Directory setup
 INSTALL_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$INSTALL_DIR"
 
-echo -e "${CYAN}[*] Installing matazero core package...${NC}"
-python3 -m pip install --upgrade pip setuptools wheel
-python3 -m pip install -e .
+# Create/use isolated virtual environment to comply with PEP 668 (Debian/Kali/Ubuntu)
+VENV_DIR="${MATAZERO_VENV:-$HOME/.matazero/venv}"
+if [ ! -d "$VENV_DIR" ]; then
+    echo -e "${CYAN}[*] Creating virtual environment at $VENV_DIR...${NC}"
+    if ! python3 -m venv "$VENV_DIR" 2>/dev/null; then
+        if command -v apt-get &> /dev/null; then
+            echo -e "${YELLOW}[!] python3-venv not available. Installing python3-venv via apt...${NC}"
+            sudo apt-get update && sudo apt-get install -y python3-venv python3-pip
+            python3 -m venv "$VENV_DIR"
+        else
+            echo -e "${RED}[X] Failed to create virtual environment. Please install python3-venv.${NC}"
+            exit 1
+        fi
+    fi
+else
+    echo -e "${GREEN}[OK] Using existing virtual environment at $VENV_DIR${NC}"
+fi
+
+VENV_PY="$VENV_DIR/bin/python"
+VENV_BIN="$VENV_DIR/bin"
+
+echo -e "${CYAN}[*] Installing matazero core package into virtual environment...${NC}"
+"$VENV_PY" -m pip install --upgrade pip "setuptools>=77.0.3" wheel
+"$VENV_PY" -m pip install -e .
+
+# Expose CLI launchers in ~/.local/bin if writable
+LOCAL_BIN="$HOME/.local/bin"
+mkdir -p "$LOCAL_BIN"
+for bin_name in matazero mata imgint; do
+    if [ -x "$VENV_BIN/$bin_name" ]; then
+        ln -sf "$VENV_BIN/$bin_name" "$LOCAL_BIN/$bin_name"
+    fi
+done
+echo -e "${GREEN}[OK] Linked CLI commands into $LOCAL_BIN${NC}"
 
 # Install UNIX Man Page if running on Linux/macOS
 if [ -f "docs/man/matazero.1" ]; then
     echo -e "${CYAN}[*] Installing man page (matazero.1)...${NC}"
     MAN_TARGET="/usr/local/share/man/man1"
-    if [ -w "/usr/local/share/man/man1" ]; then
-        mkdir -p "$MAN_TARGET"
-        cp docs/man/matazero.1 "$MAN_TARGET/matazero.1"
-        chmod 644 "$MAN_TARGET/matazero.1"
-        echo -e "${GREEN}[OK] Man page installed to $MAN_TARGET/matazero.1${NC}"
+    if [ -w "$MAN_TARGET" ]; then
+        if mkdir -p "$MAN_TARGET" && cp docs/man/matazero.1 "$MAN_TARGET/matazero.1" && chmod 644 "$MAN_TARGET/matazero.1"; then
+            echo -e "${GREEN}[OK] Man page installed to $MAN_TARGET/matazero.1${NC}"
+        else
+            echo -e "${YELLOW}[!] Failed to install man page to $MAN_TARGET (skipped).${NC}"
+        fi
     elif command -v sudo &> /dev/null && [ "$EUID" -ne 0 ]; then
-        sudo mkdir -p "$MAN_TARGET" 2>/dev/null || true
-        sudo cp docs/man/matazero.1 "$MAN_TARGET/matazero.1" 2>/dev/null || true
-        sudo chmod 644 "$MAN_TARGET/matazero.1" 2>/dev/null || true
-        echo -e "${GREEN}[OK] Man page installed to $MAN_TARGET/matazero.1 (via sudo)${NC}"
+        if sudo mkdir -p "$MAN_TARGET" 2>/dev/null && \
+           sudo cp docs/man/matazero.1 "$MAN_TARGET/matazero.1" 2>/dev/null && \
+           sudo chmod 644 "$MAN_TARGET/matazero.1" 2>/dev/null; then
+            echo -e "${GREEN}[OK] Man page installed to $MAN_TARGET/matazero.1 (via sudo)${NC}"
+        else
+            echo -e "${YELLOW}[!] Could not install man page to $MAN_TARGET via sudo (skipped).${NC}"
+        fi
+    else
+        echo -e "${YELLOW}[!] $MAN_TARGET is not writable; skipping man page installation.${NC}"
     fi
 fi
 
 # Optional Shell Completion Setup
 echo -e "${CYAN}[*] Setting up shell autocompletion...${NC}"
-if [ -d "$HOME/.bashrc" ] || [ -f "$HOME/.bashrc" ]; then
+if [ -f "$HOME/.bashrc" ]; then
     if ! grep -q "_MATAZERO_COMPLETE=bash_source" "$HOME/.bashrc" 2>/dev/null; then
         echo 'eval "$(_MATAZERO_COMPLETE=bash_source matazero)"' >> "$HOME/.bashrc"
         echo -e "${GREEN}[OK] Bash autocompletion added to ~/.bashrc${NC}"
@@ -90,37 +116,33 @@ fi
 if [ -f "$HOME/.zshrc" ]; then
     ZFUNC_DIR="$HOME/.zfunc"
     mkdir -p "$ZFUNC_DIR"
-    matazero completion zsh > "$ZFUNC_DIR/_matazero" 2>/dev/null || true
-    echo -e "${GREEN}[OK] Zsh autocompletion written to ~/.zfunc/_matazero${NC}"
+    if "$VENV_BIN/matazero" completion zsh > "$ZFUNC_DIR/_matazero" 2>/dev/null; then
+        echo -e "${GREEN}[OK] Zsh autocompletion written to ~/.zfunc/_matazero${NC}"
+    fi
 fi
 
-# Optional Ollama Setup
+# Optional Ollama Info (no unverified curl | sh execution)
 echo ""
 echo -e "${CYAN}${BOLD}--- Local AI Vision Setup (Optional) ---${NC}"
 if command -v ollama &> /dev/null; then
     echo -e "${GREEN}[OK] Ollama is already installed.${NC}"
 else
-    echo -e "${YELLOW}[?] Would you like to install Ollama for offline local AI vision? [y/N]${NC}"
-    read -r -t 15 INSTALL_OLLAMA || INSTALL_OLLAMA="n"
-    if [[ "$INSTALL_OLLAMA" =~ ^[Yy]$ ]]; then
-        echo -e "${CYAN}[*] Installing Ollama...${NC}"
-        curl -fsSL https://ollama.com/install.sh | sh
-    else
-        echo -e "${YELLOW}[-] Skipping Ollama installation.${NC}"
-    fi
+    echo -e "${YELLOW}[i] Ollama is not installed. To enable offline local AI vision (matazero ask),${NC}"
+    echo -e "${YELLOW}    install Ollama manually from: https://ollama.com/download${NC}"
 fi
 
 # Verification
 echo ""
 echo -e "${CYAN}[*] Verifying installation...${NC}"
-if command -v matazero &> /dev/null; then
-    echo -e "${GREEN}${BOLD}[✔] matazero successfully installed!${NC}"
-    matazero --version
-else
-    echo -e "${GREEN}[✔] Installed! Run directly via:${NC} ${BOLD}python3 -m matazero --help${NC}"
+"$VENV_BIN/matazero" --version
+echo -e "${GREEN}${BOLD}[OK] matazero successfully installed in $VENV_DIR!${NC}"
+
+if ! echo ":$PATH:" | grep -q ":$LOCAL_BIN:"; then
+    echo -e "${YELLOW}[i] Note: Ensure $LOCAL_BIN is in your PATH (e.g. export PATH=\"\$HOME/.local/bin:\$PATH\").${NC}"
 fi
 
 echo ""
 echo -e "${GREEN}${BOLD}Installation Complete!${NC}"
 echo -e "Try running:  ${CYAN}matazero --help${NC}"
+echo -e "Or directly:  ${CYAN}$VENV_BIN/matazero --help${NC}"
 echo -e "View manual:  ${CYAN}man matazero${NC}"

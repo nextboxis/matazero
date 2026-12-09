@@ -3,6 +3,7 @@
 from __future__ import annotations
 import os
 import struct
+import tempfile
 from pathlib import Path
 from typing import Optional, Tuple
 from imgint.core.sniff.detector import FormatDetector
@@ -21,6 +22,14 @@ class MetadataCleaner:
         Returns:
             (cleaned_bytes, original_size, cleaned_size)
         """
+        in_p = Path(input_path).resolve()
+        if output_path is not None:
+            out_p_check = Path(output_path)
+            if out_p_check.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink output path: {out_p_check}")
+            if out_p_check.resolve() == in_p:
+                raise ValueError(f"Refusing in-place overwrite of input file: {out_p_check}")
+
         with BoundedReader(input_path) as reader:
             detected = FormatDetector.detect(reader)
             data = reader.get_all_bytes()
@@ -41,11 +50,25 @@ class MetadataCleaner:
             out_p = Path(output_path)
             if out_p.is_symlink():
                 raise ValueError(f"Refusing to overwrite symlink output path: {out_p}")
-            out_p.parent.mkdir(parents=True, exist_ok=True)
-            tmp_p = out_p.with_name(f".{out_p.name}.tmp")
-            with open(tmp_p, "wb") as f:
-                f.write(cleaned)
-            os.replace(tmp_p, out_p)
+            out_resolved = out_p.resolve()
+            if out_resolved == in_p:
+                raise ValueError(f"Refusing in-place overwrite of input file: {out_p}")
+            parent_dir = out_resolved.parent
+            if not out_resolved.is_relative_to(parent_dir):
+                raise ValueError(f"Invalid output path: {out_p}")
+            parent_dir.mkdir(parents=True, exist_ok=True)
+            tmp_fd, tmp_name = tempfile.mkstemp(prefix=f".{out_resolved.name}.", suffix=".tmp", dir=str(parent_dir))
+            tmp_p = Path(tmp_name)
+            try:
+                with os.fdopen(tmp_fd, "wb") as f:
+                    f.write(cleaned)
+                os.replace(tmp_p, out_resolved)
+            except Exception:
+                try:
+                    tmp_p.unlink(missing_ok=True)
+                except Exception:
+                    pass
+                raise
 
         return cleaned, orig_size, clean_size
 
@@ -89,12 +112,32 @@ class MetadataCleaner:
                 continue
 
             if marker == 0xDA:
-                eoi_idx = data.find(b"\xFF\xD9", offset)
-                if eoi_idx != -1:
-                    out.extend(data[offset : eoi_idx + 2])
-                else:
-                    out.extend(data[offset:])
-                break
+                if offset + 4 > size:
+                    break
+                seg_len = struct.unpack(">H", data[offset + 2 : offset + 4])[0]
+                if seg_len < 2 or offset + 2 + seg_len > size:
+                    break
+                scan_pos = offset + 2 + seg_len
+                while scan_pos < size:
+                    ff_idx = data.find(b"\xFF", scan_pos)
+                    if ff_idx == -1:
+                        scan_pos = size
+                        break
+                    m_idx = ff_idx + 1
+                    while m_idx < size and data[m_idx] == 0xFF:
+                        m_idx += 1
+                    if m_idx >= size:
+                        scan_pos = size
+                        break
+                    next_marker = data[m_idx]
+                    if next_marker == 0x00 or (0xD0 <= next_marker <= 0xD7):
+                        scan_pos = m_idx + 1
+                        continue
+                    scan_pos = ff_idx
+                    break
+                out.extend(data[offset:scan_pos])
+                offset = scan_pos
+                continue
 
             if offset + 4 > size:
                 break
@@ -106,7 +149,14 @@ class MetadataCleaner:
             if offset + total_seg_len > size:
                 break
 
-            if marker in ALLOWED_MARKERS:
+            if marker == 0xE0:
+                payload = data[offset + 4 : offset + total_seg_len]
+                # Keep only clean JFIF APP0 header with any embedded RGB thumbnail stripped; drop JFXX/unknown APP0.
+                if payload.startswith(b"JFIF\x00") and len(payload) >= 14:
+                    clean_jfif_payload = payload[:12] + b"\x00\x00"
+                    out.extend(b"\xFF\xE0\x00\x10")
+                    out.extend(clean_jfif_payload)
+            elif marker in ALLOWED_MARKERS:
                 out.extend(data[offset : offset + total_seg_len])
 
             offset += total_seg_len
@@ -151,8 +201,7 @@ class MetadataCleaner:
         out_chunks = bytearray()
         offset = 12
         size = len(data)
-        riff_payload_size = struct.unpack("<I", data[4:8])[0]
-        riff_end = min(size, 8 + riff_payload_size) if riff_payload_size >= 4 else size
+        riff_end = min(size, 8 + struct.unpack("<I", data[4:8])[0])
         METADATA_CHUNKS = {b"EXIF", b"XMP ", b"ICCP"}
 
         while offset + 8 <= riff_end:

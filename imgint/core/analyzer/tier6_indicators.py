@@ -1,7 +1,7 @@
 """Tier 6 Forensic Indicators with mandatory Caveat and Confidence per SRD FR-7.1 - FR-7.9."""
 
 from __future__ import annotations
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from imgint.core.analyzer.base import Analyzer, AnalysisContext
 from imgint.core.model.finding import Finding, Confidence, Provenance
@@ -43,30 +43,53 @@ class IndicatorsAnalyzer(Analyzer):
 
         dt_orig_str = ctx.get_field_value("DateTimeOriginal")
         dt_mod_str = ctx.get_field_value("ModifyDate") or ctx.get_field_value("DateTime")
+        off_orig_str = ctx.get_field_value("OffsetTimeOriginal")
+        off_mod_str = ctx.get_field_value("OffsetTime")
 
         if dt_orig_str and dt_mod_str:
             dt_orig = self._parse_iso_or_exif(str(dt_orig_str))
             dt_mod = self._parse_iso_or_exif(str(dt_mod_str))
             if dt_orig and dt_mod:
-                orig_cmp = dt_orig if dt_orig.tzinfo is not None else dt_orig.replace(tzinfo=timezone.utc)
-                mod_cmp = dt_mod if dt_mod.tzinfo is not None else dt_mod.replace(tzinfo=timezone.utc)
-                if mod_cmp < orig_cmp:
-                    findings.append(
-                        Finding(
-                            name="indicator_timeline_inversion",
-                            value={
-                                "datetime_original": dt_orig_str,
-                                "modify_date": dt_mod_str,
-                                "condition": "ModifyDate precedes DateTimeOriginal",
-                            },
-                            tier=6,
-                            extractor="indicators_analyzer",
-                            confidence=Confidence.INDICATIVE,
-                            caveat=(
-                                "ModifyDate precedes DateTimeOriginal. Common false positives include camera clock "
-                                "adjustments, batch export script bugs, or timezone conversion anomalies."
-                            ),
-                            provenance=Provenance(source_layer="analyzer", extractor="indicators_analyzer"),
+                if dt_orig.tzinfo is None and off_orig_str:
+                    tz = self._parse_tz_offset(str(off_orig_str))
+                    if tz is not None:
+                        dt_orig = dt_orig.replace(tzinfo=tz)
+                if dt_mod.tzinfo is None and off_mod_str:
+                    tz = self._parse_tz_offset(str(off_mod_str))
+                    if tz is not None:
+                        dt_mod = dt_mod.replace(tzinfo=tz)
+
+                # Only compare when both timestamps are naive or both are tz-aware to prevent false positives.
+                if (dt_orig.tzinfo is None) == (dt_mod.tzinfo is None):
+                    if dt_orig.tzinfo is not None:
+                        is_inverted = dt_mod.astimezone(timezone.utc) < dt_orig.astimezone(timezone.utc)
+                    else:
+                        is_inverted = dt_mod < dt_orig
+                    if is_inverted:
+                        findings.append(
+                            Finding(
+                                name="indicator_timeline_inversion",
+                                value={
+                                    "datetime_original": dt_orig_str,
+                                    "modify_date": dt_mod_str,
+                                    "condition": "ModifyDate precedes DateTimeOriginal",
+                                },
+                                tier=6,
+                                extractor="indicators_analyzer",
+                                confidence=Confidence.INDICATIVE,
+                                caveat=(
+                                    "ModifyDate precedes DateTimeOriginal. Common false positives include camera clock "
+                                    "adjustments, batch export script bugs, or timezone conversion anomalies."
+                                ),
+                                provenance=Provenance(source_layer="analyzer", extractor="indicators_analyzer"),
+                            )
+                        )
+                else:
+                    diagnostics.append(
+                        Diagnostic(
+                            level="info",
+                            message="Skipped timeline inversion check due to mixed naive and timezone-aware timestamps.",
+                            source="indicators_analyzer",
                         )
                     )
 
@@ -114,6 +137,31 @@ class IndicatorsAnalyzer(Analyzer):
                     )
 
         return findings, diagnostics
+
+    def _parse_tz_offset(self, offset_str: str) -> Optional[timezone]:
+        s = offset_str.strip()
+        if not s:
+            return None
+        if s.upper() == "Z":
+            return timezone.utc
+        try:
+            sign = -1 if s.startswith("-") else 1
+            body = s.lstrip("+-")
+            if ":" in body:
+                parts = body.split(":")
+                hours = int(parts[0])
+                mins = int(parts[1]) if len(parts) > 1 else 0
+            elif len(body) == 4 and body.isdigit():
+                hours = int(body[:2])
+                mins = int(body[2:])
+            else:
+                hours = int(body)
+                mins = 0
+            if hours > 14 or mins >= 60:
+                return None
+            return timezone(timedelta(minutes=sign * (hours * 60 + mins)))
+        except Exception:
+            return None
 
     def _parse_iso_or_exif(self, s: str) -> Optional[datetime]:
         s = s.strip()

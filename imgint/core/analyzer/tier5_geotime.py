@@ -12,7 +12,7 @@ Enhanced with 6-point false-positive elimination:
 from __future__ import annotations
 import json
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 from imgint.core.analyzer.base import Analyzer, AnalysisContext
@@ -66,7 +66,10 @@ class GeoTimeAnalyzer(Analyzer):
         gps_measure_mode = ctx.get_field_value("GPSInfo:GPSMeasureMode") or ctx.get_field_value("GPSMeasureMode")
         gps_diff = ctx.get_field_value("GPSInfo:GPSDifferential") or ctx.get_field_value("GPSDifferential")
         gps_img_dir = ctx.get_field_value("GPSInfo:GPSImgDirection") or ctx.get_field_value("GPSImgDirection")
-        gps_img_dir_ref = ctx.get_field_value("GPSInfo:GPSImgDirectionRef") or ctx.get_field_value("GPSImgDirectionRef") or "T"
+        raw_dir_ref = ctx.get_field_value("GPSInfo:GPSImgDirectionRef") or ctx.get_field_value("GPSImgDirectionRef")
+        gps_img_dir_ref = str(raw_dir_ref).strip().upper() if raw_dir_ref is not None else "T"
+        if gps_img_dir_ref not in {"T", "M"}:
+            gps_img_dir_ref = "T"
         focal_len_raw = ctx.get_field_value("FocalLength")
         focal_len_35_raw = ctx.get_field_value("FocalLengthIn35mmFilm")
         date_orig = ctx.get_field_value("DateTimeOriginal") or ctx.get_field_value("DateTime")
@@ -75,7 +78,7 @@ class GeoTimeAnalyzer(Analyzer):
         lat_dec: Optional[float] = None
         lon_dec: Optional[float] = None
 
-        if lat_raw and lon_raw:
+        if lat_raw is not None and lon_raw is not None:
             try:
                 lat_dec = self._convert_dms_to_decimal(lat_raw, lat_ref)
                 lon_dec = self._convert_dms_to_decimal(lon_raw, lon_ref)
@@ -214,8 +217,8 @@ class GeoTimeAnalyzer(Analyzer):
         if alt_raw is not None:
             alt_m = self._convert_rational_to_float(alt_raw)
             if alt_m is not None:
-                if alt_ref in (1, "1"):
-                    alt_m = -alt_m
+                if alt_ref in (1, "1", b"\x01"):
+                    alt_m = -abs(alt_m)
                 findings.append(
                     Finding(
                         name="gps_altitude_claimed",
@@ -229,20 +232,26 @@ class GeoTimeAnalyzer(Analyzer):
                 )
 
         dop_value: Optional[float] = None
-        if dop_raw:
+        if dop_raw is not None:
             try:
                 dop_value = self._convert_rational_to_float(dop_raw)
             except Exception:
                 pass
 
         if coords_valid and lat_dec is not None and lon_dec is not None:
+            parsed_gps_diff: Optional[int] = None
+            if gps_diff is not None:
+                try:
+                    parsed_gps_diff = int(gps_diff)
+                except (ValueError, TypeError):
+                    parsed_gps_diff = None
             telemetry: Dict[str, Any] = {
                 "has_satellite_data": bool(gps_satellites),
                 "satellites": str(gps_satellites) if gps_satellites else None,
                 "status": str(gps_status) if gps_status else None,
                 "measure_mode": str(gps_measure_mode) if gps_measure_mode else None,
-                "differential": int(gps_diff) if gps_diff is not None else None,
-                "has_altitude": bool(alt_raw),
+                "differential": parsed_gps_diff,
+                "has_altitude": alt_raw is not None,
                 "has_timestamp": bool(gps_date and gps_time),
                 "dop": dop_value,
             }
@@ -281,14 +290,26 @@ class GeoTimeAnalyzer(Analyzer):
 
         dt_capture = self._parse_datetime(date_orig)
         dt_capture_utc: Optional[datetime] = None
+        if dt_capture is not None:
+            if dt_capture.tzinfo is not None:
+                dt_capture_utc = dt_capture.astimezone(timezone.utc)
+            elif offset_time:
+                parsed_tz = self._parse_tz_offset(str(offset_time))
+                if parsed_tz is not None:
+                    dt_capture_utc = dt_capture.replace(tzinfo=parsed_tz).astimezone(timezone.utc)
 
         if coords_valid and lat_dec is not None and lon_dec is not None and dt_capture is not None:
-            dt_capture_utc = GeoLocator.resolve_capture_utc(
+            resolved_from_geo = GeoLocator.resolve_capture_utc(
                 str(date_orig), lat_dec, lon_dec, offset_str=offset_time
             )
+            if resolved_from_geo is not None:
+                dt_capture_utc = resolved_from_geo
 
+            solar_dt = dt_capture_utc or (
+                dt_capture.astimezone(timezone.utc) if dt_capture.tzinfo else dt_capture.replace(tzinfo=timezone.utc)
+            )
             solar_pos = GeoLocator.compute_solar_chronolocation(
-                lat_dec, lon_dec, dt_capture_utc or dt_capture
+                lat_dec, lon_dec, solar_dt
             )
             if solar_pos:
                 utc_method = "explicit_offset" if offset_time else "iana_timezone_inference"
@@ -351,51 +372,78 @@ class GeoTimeAnalyzer(Analyzer):
         if coords_valid and lat_dec is not None and lon_dec is not None and gps_img_dir is not None:
             try:
                 img_dir_val = self._convert_rational_to_float(gps_img_dir)
-                f_mm = self._convert_rational_to_float(focal_len_raw) if focal_len_raw else None
-                f_35 = self._convert_rational_to_float(focal_len_35_raw) if focal_len_35_raw else None
+                if img_dir_val is not None:
+                    f_mm = self._convert_rational_to_float(focal_len_raw) if focal_len_raw is not None else None
+                    f_35 = self._convert_rational_to_float(focal_len_35_raw) if focal_len_35_raw is not None else None
 
-                cone = OpticalRayCaster.calculate_viewing_cone(
-                    lat=lat_dec,
-                    lon=lon_dec,
-                    heading_deg=img_dir_val,
-                    heading_ref=str(gps_img_dir_ref),
-                    focal_length_35mm=f_35,
-                    focal_length_mm=f_mm,
-                    viewing_distance_meters=300.0,
-                )
-                findings.append(
-                    Finding(
-                        name="optical_viewing_cone",
-                        value=cone.to_dict(),
-                        tier=5,
-                        extractor="optical_raycaster",
-                        confidence=Confidence.DERIVED,
-                        caveat="Camera optical sightline and field-of-view viewing cone projected onto terrain from compass heading and lens focal length.",
-                        provenance=Provenance(source_layer="analyzer", extractor="optical_raycaster"),
+                    cone = OpticalRayCaster.calculate_viewing_cone(
+                        lat=lat_dec,
+                        lon=lon_dec,
+                        heading_deg=img_dir_val,
+                        heading_ref=str(gps_img_dir_ref),
+                        focal_length_35mm=f_35,
+                        focal_length_mm=f_mm,
+                        viewing_distance_meters=300.0,
                     )
-                )
+                    findings.append(
+                        Finding(
+                            name="optical_viewing_cone",
+                            value=cone.to_dict(),
+                            tier=5,
+                            extractor="optical_raycaster",
+                            confidence=Confidence.DERIVED,
+                            caveat="Camera optical sightline and field-of-view viewing cone projected onto terrain from compass heading and lens focal length.",
+                            provenance=Provenance(source_layer="analyzer", extractor="optical_raycaster"),
+                        )
+                    )
             except Exception:
                 pass
 
         if date_orig and gps_date:
-            date_orig_prefix = str(date_orig).replace(":", "-")[:10]
-            gps_date_clean = str(gps_date).replace(":", "-")[:10]
-            if date_orig_prefix != gps_date_clean:
-                findings.append(
-                    Finding(
-                        name="temporal_crosscheck_divergence",
-                        value={
-                            "datetime_original_date": date_orig_prefix,
-                            "gps_datestamp_date": gps_date_clean,
-                            "divergence": "Dates disagree",
-                        },
-                        tier=5,
-                        extractor="temporal_crosscheck",
-                        confidence=Confidence.INDICATIVE,
-                        caveat="Discrepancy may result from camera clock drift, unsynchronized GPS lock, or manual metadata edit.",
-                        provenance=Provenance(source_layer="analyzer", extractor="temporal_crosscheck"),
+            date_orig_prefix = str(date_orig).strip().replace(":", "-")[:10]
+            gps_date_clean = str(gps_date).strip().replace(":", "-")[:10]
+            if dt_capture_utc is not None:
+                utc_date_str = dt_capture_utc.astimezone(timezone.utc).strftime("%Y-%m-%d")
+                if utc_date_str != gps_date_clean:
+                    findings.append(
+                        Finding(
+                            name="temporal_crosscheck_divergence",
+                            value={
+                                "datetime_original_date": date_orig_prefix,
+                                "datetime_original_utc_date": utc_date_str,
+                                "gps_datestamp_date": gps_date_clean,
+                                "divergence": "Dates disagree",
+                            },
+                            tier=5,
+                            extractor="temporal_crosscheck",
+                            confidence=Confidence.INDICATIVE,
+                            caveat="Discrepancy may result from camera clock drift, unsynchronized GPS lock, or manual metadata edit.",
+                            provenance=Provenance(source_layer="analyzer", extractor="temporal_crosscheck"),
+                        )
                     )
-                )
+            else:
+                try:
+                    d_orig = datetime.strptime(date_orig_prefix, "%Y-%m-%d").date()
+                    d_gps = datetime.strptime(gps_date_clean, "%Y-%m-%d").date()
+                    day_gap = abs((d_orig - d_gps).days)
+                except Exception:
+                    day_gap = 0
+                if day_gap > 1:
+                    findings.append(
+                        Finding(
+                            name="temporal_crosscheck_divergence",
+                            value={
+                                "datetime_original_date": date_orig_prefix,
+                                "gps_datestamp_date": gps_date_clean,
+                                "divergence": f"Dates disagree by {day_gap} days",
+                            },
+                            tier=5,
+                            extractor="temporal_crosscheck",
+                            confidence=Confidence.INDICATIVE,
+                            caveat="Discrepancy may result from camera clock drift, unsynchronized GPS lock, or manual metadata edit.",
+                            provenance=Provenance(source_layer="analyzer", extractor="temporal_crosscheck"),
+                        )
+                    )
 
         if offset_time and coords_valid and lon_dec is not None and lat_dec is not None:
             try:
@@ -469,7 +517,10 @@ class GeoTimeAnalyzer(Analyzer):
         try:
             mtime_epoch = ctx.file_path.stat().st_mtime
             if dt_capture:
-                capture_epoch = (dt_capture_utc or dt_capture).timestamp()
+                capture_dt_utc = dt_capture_utc or (
+                    dt_capture.astimezone(timezone.utc) if dt_capture.tzinfo else dt_capture.replace(tzinfo=timezone.utc)
+                )
+                capture_epoch = capture_dt_utc.timestamp()
                 delta_seconds = mtime_epoch - capture_epoch
 
                 if delta_seconds < -60:
@@ -495,7 +546,7 @@ class GeoTimeAnalyzer(Analyzer):
                                 name="filesystem_mtime_precedes_capture",
                                 value={
                                     "filesystem_mtime_utc": datetime.fromtimestamp(mtime_epoch, timezone.utc).isoformat(),
-                                    "claimed_capture_time_utc": (dt_capture_utc or dt_capture).isoformat(),
+                                    "claimed_capture_time_utc": capture_dt_utc.isoformat(),
                                     "delta_seconds": round(delta_seconds, 1),
                                     "is_hour_aligned": False,
                                 },
@@ -552,14 +603,16 @@ class GeoTimeAnalyzer(Analyzer):
         return findings, diagnostics
 
     def _convert_dms_to_decimal(self, dms_raw: Any, ref: str) -> Optional[float]:
-        if not dms_raw:
+        if dms_raw is None:
             return None
 
         try:
             if isinstance(dms_raw, (int, float)):
                 val = float(dms_raw)
+                if not math.isfinite(val):
+                    return None
                 if ref in ("S", "W"):
-                    val = -val
+                    val = -abs(val)
                 return val
 
             if isinstance(dms_raw, (list, tuple)) and len(dms_raw) >= 3:
@@ -568,8 +621,10 @@ class GeoTimeAnalyzer(Analyzer):
                 secs = self._convert_rational_to_float(dms_raw[2])
                 if deg is None or mins is None or secs is None:
                     return None
-                dec = deg + (mins / 60.0) + (secs / 3600.0)
+                dec = abs(deg) + (abs(mins) / 60.0) + (abs(secs) / 3600.0)
                 if ref in ("S", "W"):
+                    dec = -abs(dec)
+                elif deg < 0:
                     dec = -dec
                 return dec
         except Exception:
@@ -583,28 +638,68 @@ class GeoTimeAnalyzer(Analyzer):
         try:
             if isinstance(val, (list, tuple)) and len(val) == 2:
                 num, den = val
-                return float(num) / float(den) if den != 0 else None
-            return float(val)
+                den_f = float(den)
+                if den_f == 0.0:
+                    return None
+                res = float(num) / den_f
+                return res if math.isfinite(res) else None
+            res = float(val)
+            return res if math.isfinite(res) else None
         except Exception:
             return None
 
     def _offline_reverse_geocode(self, lat: float, lon: float) -> Optional[Dict[str, Any]]:
         return GeoLocator.reverse_geocode_offline(lat, lon)
 
+    def _parse_tz_offset(self, offset_str: str) -> Optional[timezone]:
+        s = offset_str.strip()
+        if not s:
+            return None
+        if s.upper() == "Z":
+            return timezone.utc
+        try:
+            sign = -1 if s.startswith("-") else 1
+            body = s.lstrip("+-")
+            if ":" in body:
+                parts = body.split(":")
+                hours = int(parts[0])
+                mins = int(parts[1]) if len(parts) > 1 else 0
+            elif len(body) == 4 and body.isdigit():
+                hours = int(body[:2])
+                mins = int(body[2:])
+            else:
+                hours = int(body)
+                mins = 0
+            if hours > 14 or mins >= 60:
+                return None
+            return timezone(timedelta(minutes=sign * (hours * 60 + mins)))
+        except Exception:
+            return None
+
     def _parse_datetime(self, date_str: Optional[str]) -> Optional[datetime]:
         if not date_str or not isinstance(date_str, str):
             return None
+        s = date_str.strip()
+        if not s:
+            return None
+        try:
+            iso_s = s.replace("Z", "+00:00") if s.endswith("Z") else s
+            return datetime.fromisoformat(iso_s)
+        except Exception:
+            pass
         formats = [
             "%Y:%m:%d %H:%M:%S",
             "%Y-%m-%d %H:%M:%S",
             "%Y-%m-%dT%H:%M:%SZ",
             "%Y-%m-%dT%H:%M:%S",
         ]
-        clean_str = date_str.strip().split("+")[0].split(".")[0]
+        clean_str = s.split(".")[0]
         for fmt in formats:
             try:
                 dt = datetime.strptime(clean_str, fmt)
-                return dt.replace(tzinfo=timezone.utc)
+                if fmt.endswith("Z"):
+                    return dt.replace(tzinfo=timezone.utc)
+                return dt
             except Exception:
                 pass
         return None

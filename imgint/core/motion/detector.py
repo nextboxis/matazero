@@ -78,7 +78,7 @@ class MotionPhotoDetector:
                     if vid_start + 12 <= total_size:
                         box_tag = reader.read_bytes(vid_start + 4, 4)
                         if box_tag == b"ftyp":
-                            brand = reader.read_bytes(vid_start + 8, 4).decode("ascii", errors="replace")
+                            brand = reader.read_bytes(vid_start + 8, 4).decode("ascii", errors="replace").strip()
                             info.is_motion_photo = True
                             info.motion_type = "GOOGLE_PIXEL_MICROVIDEO" if "GCamera" in all_text else "SAMSUNG_MOTION_PHOTO"
                             info.video_offset = vid_start
@@ -87,20 +87,19 @@ class MotionPhotoDetector:
                             info.xmp_attributes = xmp_attrs
                             return info
 
-            scan_len = min(total_size, reader.max_read_size)
-            raw_bytes = reader.read_bytes(0, scan_len)
             ftyp_idx = 0
-            while True:
-                ftyp_pos = raw_bytes.find(b"ftyp", ftyp_idx)
+            while ftyp_idx < total_size:
+                ftyp_pos = reader.find(b"ftyp", ftyp_idx)
                 if ftyp_pos == -1:
                     break
                 if ftyp_pos >= 4:
                     box_start = ftyp_pos - 4
-                    if box_start > 0 and ftyp_pos + 8 <= len(raw_bytes):
-                        box_len = struct.unpack(">I", raw_bytes[box_start:box_start + 4])[0]
+                    if box_start > 0 and box_start + 12 <= total_size:
+                        header12 = reader.read_bytes(box_start, 12)
+                        box_len = struct.unpack(">I", header12[:4])[0]
                         if 8 <= box_len <= (total_size - box_start):
-                            brand = raw_bytes[ftyp_pos + 4:ftyp_pos + 8].decode("ascii", errors="replace")
-                            if brand in ("mp41", "mp42", "isom", "iso2", "avc1", "qt  ", "MSNV"):
+                            brand = header12[8:12].decode("ascii", errors="replace").strip()
+                            if brand in ("mp41", "mp42", "isom", "iso2", "avc1", "qt", "MSNV"):
                                 info.is_motion_photo = True
                                 info.motion_type = "GENERIC_EMBEDDED_MP4"
                                 info.video_offset = box_start

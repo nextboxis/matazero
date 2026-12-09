@@ -365,7 +365,7 @@ def test_svg_sniffing_bom_utf16_and_xss_detection():
     samples = [
         b"\xef\xbb\xbf<!-- comment --><svg xmlns='http://www.w3.org/2000/svg'></svg>",
         b'<?xml version="1.0"?><!DOCTYPE svg><svg:svg xmlns:svg="http://www.w3.org/2000/svg"/>',
-        "<svg xmlns='http://www.w3.org/2000/svg'></svg>".encode("utf-16-le"),
+        " <svg xmlns='http://www.w3.org/2000/svg'></svg>".encode("utf-16-le"),
         b"\xff\xfe" + "<svg xmlns='http://www.w3.org/2000/svg'></svg>".encode("utf-16-le"),
         b"\xfe\xff" + "<svg xmlns='http://www.w3.org/2000/svg'></svg>".encode("utf-16-be"),
     ]
@@ -773,12 +773,14 @@ def test_timeline_csv_formula_injection_and_crypto_cbc_mac_and_1px_detector():
     csv_out = TimelineExporter.to_plaso_csv(report)
     assert "'=cmd|" in csv_out
 
-    # CBC tamper test
+    # CBC Encrypt-then-MAC tamper test (v2.4.0 uses 'hmac' + 'padding_bytes')
     img = Image.new("RGB", (16, 16), color="purple")
     enc_img, meta = AesImageCipher.encrypt_pixels(img, "StrongPass!", mode="cbc")
+    assert "hmac" in meta
+    assert meta.get("kdf_iterations") == AesImageCipher.PBKDF2_ITERATIONS
     tampered_meta = dict(meta)
-    tampered_meta["tag"] = "00" * (len(meta["tag"]) // 2)
-    with pytest.raises(ValueError, match="Decryption failed"):
+    tampered_meta["hmac"] = "00" * (len(meta["hmac"]) // 2)
+    with pytest.raises(ValueError, match="Decryption failed|authentication"):
         AesImageCipher.decrypt_pixels(enc_img, "StrongPass!", tampered_meta)
 
     # 1px wide image detector must not return NaN
@@ -787,9 +789,425 @@ def test_timeline_csv_formula_injection_and_crypto_cbc_mac_and_1px_detector():
     det = EncryptionDetector.detect_image(thin_img)
     assert not math.isnan(det["gradient_diff"])
 
-    # Stego bpc=2 raises ValueError rather than silent no-op; empty payload round-trips
+    # Stego bpc=2 and empty payload both raise ValueError
     with pytest.raises(ValueError):
         LsbStego.inject(img, b"test", bits_per_channel=2)
-    empty_stego = LsbStego.inject(img, b"")
-    extracted_empty, _ = LsbStego.extract(empty_stego)
-    assert extracted_empty == b""
+    with pytest.raises(ValueError):
+        LsbStego.inject(img, b"")
+
+
+def test_leaflet_and_dossier_script_json_escaping():
+    """Ensure <script>, >, &, U+2028, U+2029 are safely escaped in Leaflet and CaseDossier embedded JSON."""
+    from imgint.core.report.dossier import CaseDossierGenerator
+
+    evil = "</script><script>alert(1)</script>&\u2028\u2029"
+    pts = [
+        {
+            "latitude": 13.08,
+            "longitude": 80.27,
+            "file_name": evil,
+            "optical_viewing_cone": {
+                "heading_deg": 45,
+                "heading_ref": evil,
+                "hfov_degrees": 60,
+                "focal_length_35mm": 28,
+                "polygon_latlngs": [[13.08, 80.27], [13.09, 80.28], [13.09, 80.26]],
+            },
+        }
+    ]
+    leaflet_html = GeoExporter.to_leaflet_html(pts, title=evil)
+    assert "</script><script>alert(1)" not in leaflet_html
+    assert "\\u003c/script\\u003e" in leaflet_html
+    assert "${esc(cone.heading_ref)}" in leaflet_html
+    assert "\u2028" not in leaflet_html
+    assert "\u2029" not in leaflet_html
+
+    rec = AnalysisRecord(
+        file_path=f"/tmp/{evil}.jpg",
+        file_size=123,
+        mime_type="image/jpeg",
+        sha256="a" * 64,
+        tool_version="2.4.0",
+        corpus_version="2026.09",
+    )
+    dossier_html = CaseDossierGenerator.generate_html([rec], case_id=evil)
+    assert "</script><script>alert(1)" not in dossier_html
+    assert "\\u003c/script\\u003e" in dossier_html
+
+
+def test_ollama_client_rejects_url_injection_and_blocks_redirects():
+    """Ensure OllamaClient rejects query/fragment/path/credential injection and refuses HTTP 3xx redirects."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    import threading
+    import urllib.error
+
+    for bad_url in (
+        "http://127.0.0.1:11434?evil=1",
+        "http://127.0.0.1:11434#frag",
+        "http://127.0.0.1:11434/extra/path",
+        "http://user:pass@127.0.0.1:11434",
+        "http://host.docker.internal:11434",
+    ):
+        with pytest.raises(ValueError):
+            OllamaClient(host=bad_url)
+
+    class _RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+            self.end_headers()
+
+        def log_message(self, format, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        client = OllamaClient(host=f"http://127.0.0.1:{port}", timeout=5)
+        assert client.is_available() is False
+        # Direct opener test confirms _NoRedirectHandler raises HTTPError on 302
+        import urllib.request
+        with pytest.raises(urllib.error.HTTPError, match="redirect"):
+            client._opener.open(urllib.request.Request(f"{client.host}/api/tags"), timeout=5)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_scope_signed_without_secret_fails_closed(tmp_path: Path, monkeypatch):
+    """Ensure a signed scope file fails closed when neither secret_key nor IMGINT_SCOPE_SECRET is provided."""
+    from datetime import datetime, timezone, timedelta
+
+    monkeypatch.delenv("IMGINT_SCOPE_SECRET", raising=False)
+    exp = (datetime.now(timezone.utc) + timedelta(days=5)).isoformat()
+    scope = AuthorizationScope(
+        case_id="SIGNED-001",
+        purpose="Forensic audit",
+        legal_basis="Warrant",
+        authorising_party="Lead Investigator",
+        data_subject_categories=["Evidence"],
+        permitted_operations=["tier1", "tier2"],
+        retention_period_days=30,
+        expiry_date=exp,
+    )
+    scope_file = tmp_path / "signed_scope.json"
+    scope.save_to_file(scope_file, secret_key="top-secret-hmac-key")
+
+    # Loading WITHOUT secret must fail closed
+    with pytest.raises(ScopeValidationError, match="secret_key|IMGINT_SCOPE_SECRET|signature"):
+        AuthorizationScope.load_from_file(scope_file)
+
+    # Loading WITH wrong secret must fail
+    with pytest.raises(ScopeValidationError):
+        AuthorizationScope.load_from_file(scope_file, secret_key="wrong-key")
+
+    # Loading WITH correct secret succeeds
+    loaded = AuthorizationScope.load_from_file(scope_file, secret_key="top-secret-hmac-key")
+    assert loaded.case_id == "SIGNED-001"
+
+
+def test_audit_logger_hmac_mode_and_tamper_detection(tmp_path: Path, monkeypatch):
+    """Ensure AuditLogger HMAC mode signs entries and verify_audit_chain validates with hmac.compare_digest."""
+    from imgint.core.governance.audit import AuditLogger, verify_audit_chain
+
+    monkeypatch.delenv("MATAZERO_AUDIT_SECRET", raising=False)
+    log_file = tmp_path / "hmac_audit.jsonl"
+    secret = "super-audit-hmac-secret"
+
+    logger_inst = AuditLogger(log_file, scope_id="CASE-HMAC", secret_key=secret)
+    logger_inst.log("analyze", "success", target_hash="a" * 64, details={"file": "sample.jpg"})
+    logger_inst.log("export", "success", details={"format": "json"})
+
+    # Valid with matching key
+    ok, broken_idx, _ = verify_audit_chain(log_file, secret_key=secret)
+    assert ok is True
+    assert broken_idx is None
+
+    # Fails with wrong key or missing key
+    ok_wrong, idx_wrong, _ = verify_audit_chain(log_file, secret_key="wrong-secret")
+    assert ok_wrong is False
+    assert idx_wrong == 0
+
+    ok_none, idx_none, _ = verify_audit_chain(log_file, secret_key="")
+    assert ok_none is False
+    assert idx_none == 0
+
+    # Tampering a line fails verification
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    tampered = json.loads(lines[1])
+    tampered["outcome"] = "tampered"
+    lines[1] = json.dumps(tampered)
+    log_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    ok_tamper, idx_tamper, _ = verify_audit_chain(log_file, secret_key=secret)
+    assert ok_tamper is False
+    assert idx_tamper == 1
+
+
+def test_sandbox_allowlist_kubeconfig_pythonpath_and_crop_symlink(monkeypatch, tmp_path: Path):
+    """Ensure SandboxRunner scrubs DATABASE_URL/KUBECONFIG/caller PYTHONPATH and worker rejects symlink/absolute crops."""
+    monkeypatch.setenv("DATABASE_URL", "postgres://admin:pw@localhost/prod")
+    monkeypatch.setenv("KUBECONFIG", "/home/user/.kube/config")
+    monkeypatch.setenv("PYTHONPATH", "/attacker/injected/site")
+
+    repo_root = str(tmp_path / "repo")
+    env = SandboxRunner._build_sanitized_env(repo_root)
+    assert "DATABASE_URL" not in env
+    assert "KUBECONFIG" not in env
+    assert env.get("PYTHONPATH") == repo_root
+    assert env.get("PYTHONNOUSERSITE") == "1"
+
+    # Worker crop: absolute path outside src parent must be rejected
+    src_dir = tmp_path / "src_dir"
+    other_dir = tmp_path / "other_dir"
+    src_dir.mkdir()
+    other_dir.mkdir()
+    img_path = src_dir / "img.png"
+    Image.new("RGB", (32, 32), color="green").save(img_path)
+
+    abs_outside = other_dir / "escaped.png"
+    res_abs = process_decode_tasks({
+        "file_path": str(img_path),
+        "tasks": ["crop"],
+        "x": 0, "y": 0, "width": 8, "height": 8,
+        "crop_out_path": str(abs_outside),
+    })
+    assert "error" in res_abs["tasks"]["crop"]
+    assert not abs_outside.exists()
+
+    # Worker crop: symlink target must be rejected if OS permits symlink creation
+    target_real = src_dir / "real.png"
+    target_real.write_bytes(b"original")
+    sym_out = src_dir / "link_crop.png"
+    try:
+        os.symlink(target_real, sym_out)
+    except OSError:
+        pass
+    else:
+        res_sym = process_decode_tasks({
+            "file_path": str(img_path),
+            "tasks": ["crop"],
+            "x": 0, "y": 0, "width": 8, "height": 8,
+            "crop_out_path": str(sym_out),
+        })
+        assert "error" in res_sym["tasks"]["crop"]
+        assert target_real.read_bytes() == b"original"
+
+
+def test_timeline_csv_leading_ws_formula_and_sequence_inversion(tmp_path: Path):
+    """Ensure TimelineExporter neutralizes leading-whitespace formulas and TimelineReconstructor flags sequence inversion."""
+    from datetime import datetime, timezone
+    from imgint.core.timeline.reconstructor import TimelineReport, TimelineEvent
+    from imgint.core.timeline.exporter import TimelineExporter
+
+    # Leading whitespace before '=' / '+' must still be neutralized
+    ev = TimelineEvent(
+        file_name="  +CMD|' /C calc'!A0.jpg",
+        file_path="/tmp/test.jpg",
+        sha256="d" * 64,
+        primary_timestamp=datetime(2026, 9, 1, 12, 0, 0, tzinfo=timezone.utc),
+        timestamp_source="EXIF_DateTimeOriginal",
+        raw_timestamp_str="2026:09:01 12:00:00",
+    )
+    csv_out = TimelineExporter.to_plaso_csv(TimelineReport(total_events=1, events=[ev]))
+    assert "'  +CMD|" in csv_out
+
+    # Sequence inversion: IMG_0002.jpg has an EARLIER timestamp than IMG_0001.jpg
+    f1 = tmp_path / "IMG_0001.jpg"
+    f2 = tmp_path / "IMG_0002.jpg"
+    Image.new("RGB", (16, 16), color="red").save(f1, format="JPEG")
+    Image.new("RGB", (16, 16), color="blue").save(f2, format="JPEG")
+    # Set mtime: IMG_0002 earlier (t=1700000000), IMG_0001 later (t=1700003600)
+    os.utime(f2, (1700000000, 1700000000))
+    os.utime(f1, (1700003600, 1700003600))
+
+    report = TimelineReconstructor.reconstruct([f1, f2])
+    assert any("Sequence Inversion" in a for a in report.detected_anomalies)
+
+
+def test_crypto_v2_kdf_aad_cbc_mac_and_keyed_arnold_cat_map(tmp_path: Path):
+    """Ensure AesImageCipher v2 KDF/AAD & CBC Encrypt-then-MAC work and ArnoldCatMapCipher depends on password."""
+    import numpy as np
+
+    # 1. File container v2 KDF + AAD roundtrip and header tamper rejection
+    src = tmp_path / "plain.bin"
+    enc = tmp_path / "cipher.mataenc"
+    dec = tmp_path / "decrypted.bin"
+    payload = b"Forensic secret evidence payload v2.4.0!" * 10
+    src.write_bytes(payload)
+
+    AesImageCipher.encrypt_file(src, enc, "VaultPass#2026")
+    assert enc.read_bytes()[:9] == MATA_CONTAINER_MAGIC
+    AesImageCipher.decrypt_file(enc, dec, "VaultPass#2026")
+    assert dec.read_bytes() == payload
+
+    # Flip a byte in the salt (bound by AAD) -> decryption must fail
+    tampered_bytes = bytearray(enc.read_bytes())
+    tampered_bytes[12] ^= 0xFF
+    tampered_enc = tmp_path / "tampered.mataenc"
+    tampered_enc.write_bytes(bytes(tampered_bytes))
+    with pytest.raises(ValueError):
+        AesImageCipher.decrypt_file(tampered_enc, tmp_path / "bad.bin", "VaultPass#2026")
+
+    # 2. Pixel GCM v2 metadata markers + AAD binding
+    img = Image.new("RGB", (24, 24), color=(12, 34, 56))
+    gcm_img, gcm_meta = AesImageCipher.encrypt_pixels(img, "PixelPass!", mode="gcm")
+    assert gcm_meta["kdf_iterations"] == 600_000
+    assert gcm_meta["aad_bound"] is True
+    rec_gcm = AesImageCipher.decrypt_pixels(gcm_img, "PixelPass!", gcm_meta)
+    assert np.array_equal(np.array(rec_gcm), np.array(img))
+
+    # 3. Pixel CBC Encrypt-then-MAC: ciphertext pixel flip must fail MAC verification before decrypt
+    cbc_img, cbc_meta = AesImageCipher.encrypt_pixels(img, "CbcPass!", mode="cbc")
+    assert "hmac" in cbc_meta
+    rec_cbc = AesImageCipher.decrypt_pixels(cbc_img, "CbcPass!", cbc_meta)
+    assert np.array_equal(np.array(rec_cbc), np.array(img))
+
+    cbc_arr = np.array(cbc_img)
+    cbc_arr[0, 0, 0] ^= 0x01
+    with pytest.raises(ValueError):
+        AesImageCipher.decrypt_pixels(Image.fromarray(cbc_arr), "CbcPass!", cbc_meta)
+
+    # 4. Keyed ArnoldCatMapCipher depends on password
+    grad = np.arange(32 * 32 * 3, dtype=np.uint8).reshape((32, 32, 3))
+    grad_img = Image.fromarray(grad, mode="RGB")
+    enc_a = ArnoldCatMapCipher.encrypt(grad_img, iterations=5, password="AlphaPassword")
+    enc_b = ArnoldCatMapCipher.encrypt(grad_img, iterations=5, password="BetaPassword")
+    assert not np.array_equal(np.array(enc_a), np.array(enc_b))
+
+    # Right password recovers exact pixels; wrong password does not
+    dec_ok = ArnoldCatMapCipher.decrypt(enc_a, iterations=5, password="AlphaPassword")
+    dec_wrong = ArnoldCatMapCipher.decrypt(enc_a, iterations=5, password="BetaPassword")
+    assert np.array_equal(np.array(dec_ok), grad)
+    assert not np.array_equal(np.array(dec_wrong), grad)
+
+
+def test_trailing_payload_carve_ignores_exif_thumbnail_in_normal_jpeg(tmp_path: Path):
+    """Ensure TrailingPayload.carve() does NOT falsely carve an EXIF thumbnail inside a normal camera JPEG."""
+    # Build a valid JPEG with an APP1 EXIF segment containing an embedded JPEG thumbnail (with its own FF D9!)
+    thumb_buf = io.BytesIO()
+    Image.new("RGB", (8, 8), color="blue").save(thumb_buf, format="JPEG")
+    thumb_bytes = thumb_buf.getvalue()
+    assert b"\xFF\xD9" in thumb_bytes
+
+    main_buf = io.BytesIO()
+    Image.new("RGB", (32, 32), color="red").save(main_buf, format="JPEG")
+    main_jpeg = main_buf.getvalue()
+
+    # Inject APP1 EXIF segment carrying the thumbnail right after SOI
+    exif_payload = b"Exif\x00\x00" + b"II\x2a\x00\x08\x00\x00\x00" + thumb_bytes
+    app1_seg = b"\xFF\xE1" + struct.pack(">H", len(exif_payload) + 2) + exif_payload
+    camera_jpeg = main_jpeg[:2] + app1_seg + main_jpeg[2:]
+
+    cam_path = tmp_path / "camera_with_thumb.jpg"
+    cam_path.write_bytes(camera_jpeg)
+
+    carved, offset = TrailingPayload.carve(cam_path)
+    assert carved is None
+    assert offset == -1
+
+    # Appending genuine trailing data after the final EOI MUST still be carved
+    secret = b"GENUINE_TRAILING_SECRET"
+    stego_path = tmp_path / "camera_with_trailing.jpg"
+    stego_path.write_bytes(camera_jpeg + secret)
+    carved2, offset2 = TrailingPayload.carve(stego_path)
+    assert carved2 == secret
+    assert offset2 == len(camera_jpeg)
+
+
+def test_authenticity_evaluator_unverified_c2pa_and_tampering_flags():
+    """Ensure AuthenticityEvaluator never grants verified C2PA bonus on unverified APP11 and flags tampering/editing."""
+    from imgint.core.analyzer.verdict import AuthenticityEvaluator
+
+    def _base_record() -> AnalysisRecord:
+        rec = AnalysisRecord(
+            file_path="/tmp/cam.jpg",
+            file_size=4096,
+            mime_type="image/jpeg",
+            sha256="e" * 64,
+            tool_version="2.4.0",
+            corpus_version="2026.09",
+        )
+        rec.fields = [
+            Field(standard="EXIF", name="Make", value="Apple", raw_value="Apple", value_type="ASCII"),
+            Field(standard="EXIF", name="Model", value="iPhone 15 Pro", raw_value="iPhone 15 Pro", value_type="ASCII"),
+        ]
+        rec.add_finding(Finding(
+            name="encoder_fingerprint_match",
+            value={"matched_family": "Apple iPhone", "category": "camera_hardware"},
+            tier=3,
+            extractor="test",
+            confidence=Confidence.DERIVED,
+            caveat="Test hardware match",
+        ))
+        return rec
+
+    # 1. Unverified C2PA APP11 must NOT set c2pa_signed=True or inflate score
+    rec_plain = _base_record()
+    v_plain = AuthenticityEvaluator.evaluate(rec_plain)
+
+    rec_unverified = _base_record()
+    rec_unverified.add_finding(Finding(
+        name="c2pa_manifest_presence",
+        value={"present": True, "signature_verified": False, "claim_generator": "FakeSigner"},
+        tier=1,
+        extractor="c2pa_parser",
+        confidence=Confidence.OBSERVED,
+        caveat="Unverified C2PA",
+    ))
+    v_unverified = AuthenticityEvaluator.evaluate(rec_unverified)
+    assert v_unverified.integrity_flags["c2pa_signed"] is False
+    assert v_unverified.integrity_flags["c2pa_present_unverified"] is True
+    assert v_unverified.confidence_score <= v_plain.confidence_score
+
+    # 2. Tampering (copy-move) and editing software must prevent AUTHENTIC_CAMERA_CAPTURE
+    rec_tampered = _base_record()
+    rec_tampered.fields.append(
+        Field(standard="EXIF", name="Software", value="Adobe Photoshop 2026", raw_value="Adobe Photoshop 2026", value_type="ASCII")
+    )
+    rec_tampered.add_finding(Finding(
+        name="copymove_cloning_analysis",
+        value={"is_cloned": True, "cloning_detected": True, "match_count": 42},
+        tier=7,
+        extractor="copymove",
+        confidence=Confidence.DERIVED,
+        caveat="Test copy-move",
+    ))
+    v_tampered = AuthenticityEvaluator.evaluate(rec_tampered)
+    assert v_tampered.integrity_flags["editing_software_detected"] is True
+    assert v_tampered.integrity_flags["copymove_detected"] is True
+    assert v_tampered.verdict_label != "AUTHENTIC_CAMERA_CAPTURE"
+    assert v_tampered.is_authentic is not True
+
+
+def test_cli_short_help_geo_ingest_default_and_version_consistency():
+    """Ensure `matazero -h` works, `geo ingest` default target resolves to imgint/core/data, and version is 2.4.0 everywhere."""
+    import inspect
+    import tomllib
+    from click.testing import CliRunner
+    import imgint
+    import mata
+    import matazero
+    from imgint.cli.main import cli
+    from imgint.cli.commands import geo as geo_cmd
+
+    runner = CliRunner()
+    res = runner.invoke(cli, ["-h"])
+    assert res.exit_code == 0, f"`matazero -h` failed: {res.output}"
+    assert "Usage:" in res.output
+
+    # Verify default target path in geo.py resolves cleanly to imgint/core/data/geonames_offline.json
+    geo_file = Path(inspect.getfile(geo_cmd)).resolve()
+    expected_target = geo_file.parents[2] / "core" / "data" / "geonames_offline.json"
+    assert expected_target.parent.exists(), f"Expected data dir {expected_target.parent} to exist"
+    assert 'parents[2] / "core" / "data" / "geonames_offline.json"' in geo_file.read_text(encoding="utf-8")
+
+    # Verify version consistency (2.4.0) across pyproject.toml, imgint, mata, matazero
+    pyproject_path = Path(imgint.__file__).resolve().parents[1] / "pyproject.toml"
+    pyproject_data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    assert pyproject_data["project"]["version"] == "2.4.0"
+    assert imgint.__version__ == "2.4.0"
+    assert mata.__version__ == "2.4.0"
+    assert matazero.__version__ == "2.4.0"

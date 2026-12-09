@@ -89,14 +89,17 @@ class CliDashboard:
         left_table.add_row("Software/Editor:", markup_escape(str(software)) if software else "[dim]None recorded (Direct Capture)[/dim]")
         left_table.add_row("Capture Date:", markup_escape(str(date_orig)) if date_orig else "[dim]No timestamp[/dim]")
         if dim_f and isinstance(dim_f, dict):
-            left_table.add_row("Dimensions:", f"{dim_f.get('width')} x {dim_f.get('height')} px ({dim_f.get('mode', '')})")
+            left_table.add_row(
+                "Dimensions:",
+                f"{markup_escape(str(dim_f.get('width')))} x {markup_escape(str(dim_f.get('height')))} px ({markup_escape(str(dim_f.get('mode', '')))})",
+            )
 
         enc_f = next((f.value for f in record.findings if f.name == "encoder_composite_fingerprint"), None)
         if enc_f and isinstance(enc_f, dict):
             qs = enc_f.get("estimated_qualities", [])
             q_str = f"Q~{qs[0]}" if qs else "Standard"
             ss = enc_f.get("subsampling", "Unknown")
-            left_table.add_row("Compression:", f"{q_str} (Chroma: {ss})")
+            left_table.add_row("Compression:", f"{markup_escape(str(q_str))} (Chroma: {markup_escape(str(ss))})")
 
         device_panel = Panel(left_table, title="[bold]Hardware & Device Profile[/bold]", border_style="bright_blue")
 
@@ -105,7 +108,14 @@ class CliDashboard:
         right_table.add_column("Value", style="white")
 
         gps_f = next((f.value for f in record.findings if f.name in ("gps_coordinates_claimed", "gps_location_fix")), None)
-        solar_f = next((f.value for f in record.findings if f.name == "solar_chronolocation_claimed"), None)
+        solar_f = next(
+            (
+                f.value
+                for f in record.findings
+                if f.name in ("solar_position_expected", "solar_chronolocation_angles", "solar_chronolocation_claimed")
+            ),
+            None,
+        )
 
         if gps_f and isinstance(gps_f, dict) and gps_f.get("latitude") is not None and gps_f.get("longitude") is not None:
             lat = float(gps_f.get("latitude"))
@@ -113,7 +123,7 @@ class CliDashboard:
             place = gps_f.get("nearest_place") or gps_f.get("closest_city")
             country = gps_f.get("country") or gps_f.get("country_code")
             tz = gps_f.get("timezone")
-            alt = gps_f.get("altitude_m") or gps_f.get("altitude_meters")
+            alt = gps_f.get("altitude_m") if gps_f.get("altitude_m") is not None else gps_f.get("altitude_meters")
 
             if abs(lat) < 0.0001 and abs(lon) < 0.0001:
                 right_table.add_row("GPS Coordinates:", "[yellow]0.000000, 0.000000 (Uninitialized Lock / Null Island)[/yellow]")
@@ -135,9 +145,20 @@ class CliDashboard:
                     right_table.add_row("Altitude:", f"{markup_escape(str(alt))} meters")
                 if solar_f and isinstance(solar_f, dict):
                     phase = markup_escape(str(solar_f.get("day_phase", "Daylight")))
-                    el = solar_f.get("solar_elevation_degrees", 0.0)
-                    az = solar_f.get("solar_azimuth_degrees", 0.0)
-                    right_table.add_row("Solar Chrono:", f"{phase} (Elevation: {el}°, Azimuth: {az}°)")
+                    el_val = (
+                        solar_f.get("solar_elevation_degrees")
+                        if solar_f.get("solar_elevation_degrees") is not None
+                        else solar_f.get("solar_elevation_deg", 0.0)
+                    )
+                    az_val = (
+                        solar_f.get("solar_azimuth_degrees")
+                        if solar_f.get("solar_azimuth_degrees") is not None
+                        else solar_f.get("solar_azimuth_deg", 0.0)
+                    )
+                    right_table.add_row(
+                        "Solar Chrono:",
+                        f"{phase} (Elevation: {markup_escape(str(el_val))}°, Azimuth: {markup_escape(str(az_val))}°)",
+                    )
 
                 right_table.add_row("Google Maps:", f"[cyan underline link={gmaps_url}]{gmaps_url}[/cyan underline link]")
                 right_table.add_row("OpenStreetMap:", f"[link={osm_url}]{osm_url}[/link]")
@@ -175,7 +196,10 @@ class CliDashboard:
 
         lsb_f = next((f.value for f in record.findings if f.name == "lsb_entropy_screening"), None)
         if lsb_f and isinstance(lsb_f, dict) and lsb_f.get("lsb_anomaly"):
-            threats_table.add_row("[bold yellow]LSB Stego Anomaly[/bold yellow]", f"[bold yellow]▲ High bit density ({lsb_f.get('lsb_bit_density')}) flagged[/bold yellow]")
+            threats_table.add_row(
+                "[bold yellow]LSB Stego Anomaly[/bold yellow]",
+                f"[bold yellow]▲ High bit density ({markup_escape(str(lsb_f.get('lsb_bit_density')))}) flagged[/bold yellow]",
+            )
         else:
             threats_table.add_row("LSB Stego Check", "[green]✔ Normal bit density (Natural sensor noise)[/green]")
 
@@ -228,9 +252,9 @@ class CliDashboard:
                     t_branch.add(f"[bold]{markup_escape(f.name)}[/bold] [{f.confidence.value}] — Extractor: {markup_escape(f.extractor)}\nValue: {markup_escape(str(f.value))}")
 
         h_tree = tree.add("[bold white]5. Cryptographic Hashes & Integrity[/bold white]")
-        h_tree.add(f"File SHA-256: {record.sha256}")
+        h_tree.add(f"File SHA-256: {markup_escape(str(record.sha256))}")
         if record.data_stream_sha256:
-            h_tree.add(f"Data Stream SHA-256: {record.data_stream_sha256}")
+            h_tree.add(f"Data Stream SHA-256: {markup_escape(str(record.data_stream_sha256))}")
 
         console.print(tree)
         console.print("")

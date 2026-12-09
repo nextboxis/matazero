@@ -25,8 +25,18 @@ if (-not $pythonCmd) {
     exit 1
 }
 
-$pyVer = & python -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
-Write-Host "[OK] Found Python $pyVer" -ForegroundColor Green
+$pyVer = & $pythonCmd.Source -c "import sys; print(f'{sys.version_info.major}.{sys.version_info.minor}')"
+if ($LASTEXITCODE -ne 0 -or -not $pyVer) {
+    Write-Host "[X] Failed to detect Python version using $($pythonCmd.Source)." -ForegroundColor Red
+    exit 1
+}
+
+& $pythonCmd.Source -c "import sys; sys.exit(0 if sys.version_info >= (3, 10) else 1)"
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[X] Python 3.10+ is required. Found Python $pyVer" -ForegroundColor Red
+    exit 1
+}
+Write-Host "[OK] Found Python $pyVer ($($pythonCmd.Source))" -ForegroundColor Green
 
 $installDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $installDir) {
@@ -35,10 +45,18 @@ if (-not $installDir) {
 Set-Location $installDir
 
 Write-Host "[*] Upgrading pip and build tools..." -ForegroundColor Cyan
-& python -m pip install --upgrade pip setuptools wheel --quiet
+& $pythonCmd.Source -m pip install --upgrade pip "setuptools>=77.0.3" wheel --quiet
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[X] Failed to upgrade pip/setuptools/wheel (exit code $LASTEXITCODE)." -ForegroundColor Red
+    exit $LASTEXITCODE
+}
 
 Write-Host "[*] Installing matazero package..." -ForegroundColor Cyan
-& python -m pip install -e .
+& $pythonCmd.Source -m pip install -e .
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[X] Failed to install matazero package (exit code $LASTEXITCODE)." -ForegroundColor Red
+    exit $LASTEXITCODE
+}
 
 Write-Host ""
 Write-Host "[*] Checking for Ollama local AI vision..." -ForegroundColor Cyan
@@ -51,7 +69,11 @@ if ($ollamaCmd) {
 
 Write-Host ""
 Write-Host "[*] Verifying installation..." -ForegroundColor Cyan
-& python -m matazero --version
+& $pythonCmd.Source -m matazero --version
+if ($LASTEXITCODE -ne 0) {
+    Write-Host "[X] Verification failed: 'matazero --version' exited with code $LASTEXITCODE." -ForegroundColor Red
+    exit $LASTEXITCODE
+}
 
 Write-Host ""
 Write-Host "[✔] matazero installation completed successfully!" -ForegroundColor Green

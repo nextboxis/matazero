@@ -44,10 +44,10 @@ class TimelineEvent:
 class TimelineReport:
     total_events: int
     events: List[TimelineEvent]
-    timespan_start: Optional[str]
-    timespan_end: Optional[str]
-    total_duration_str: Optional[str]
-    detected_anomalies: List[str]
+    timespan_start: Optional[str] = None
+    timespan_end: Optional[str] = None
+    total_duration_str: Optional[str] = None
+    detected_anomalies: List[str] = field(default_factory=list)
 
     def to_dict(self) -> Dict[str, Any]:
         d = asdict(self)

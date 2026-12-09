@@ -88,7 +88,10 @@ class TimelineExporter:
     @staticmethod
     def _sanitize_csv_cell(val: Any) -> str:
         s = str(val) if val is not None else ""
-        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+        stripped = s.lstrip()
+        if (s and s[0] in ("=", "+", "-", "@", "\t", "\r")) or (
+            stripped and stripped[0] in ("=", "+", "-", "@")
+        ):
             return "'" + s
         return s
 

@@ -27,7 +27,7 @@ class PayloadCarver:
         "ZIP Archive": "zip",
         "RAR Archive": "rar",
         "7z Archive": "7z",
-        "Windows Executable (PE)": "exe",
+        "Windows Executable (PE)": "exe.carved",
         "Linux ELF Executable": "elf",
         "GZIP Archive": "gz",
         "BZIP2 Archive": "bz2",
@@ -42,7 +42,7 @@ class PayloadCarver:
         elif data.startswith(b"7z\xbc\xaf\x27\x1c"):
             return "7z Archive", "7z"
         elif data.startswith(b"MZ"):
-            return "Windows Executable (PE)", "exe"
+            return "Windows Executable (PE)", "exe.carved"
         elif data.startswith(b"\x7fELF"):
             return "Linux ELF Executable", "elf"
         elif data.startswith(b"\x1f\x8b"):
@@ -77,29 +77,47 @@ class PayloadCarver:
         if trailing_len <= 0 or terminal_offset >= reader.size:
             return None
 
-        read_len = min(trailing_len, reader.max_read_size)
-        trailing_bytes = reader.read_bytes(terminal_offset, read_len)
-        p_name, p_ext = cls.identify_type(trailing_bytes)
+        actual_trailing_len = min(trailing_len, reader.size - terminal_offset)
+        header_len = min(actual_trailing_len, 64, reader.max_read_size)
+        header_bytes = reader.read_bytes(terminal_offset, header_len)
+        p_name, p_ext = cls.identify_type(header_bytes)
 
-        out_directory = Path(out_dir).resolve()
+        out_raw = Path(out_dir)
+        if out_raw.is_symlink():
+            raise ValueError(f"Refusing to carve into symlink directory: {out_raw}")
+        out_directory = out_raw.resolve()
         out_directory.mkdir(parents=True, exist_ok=True)
 
         raw_stem = reader.path.stem if reader.path else "evidence"
-        source_stem = re.sub(r"[^A-Za-z0-9._-]", "_", raw_stem) or "evidence"
-        out_file = (out_directory / f"{source_stem}_carved_0x{terminal_offset:X}.{p_ext}").resolve()
-        if not out_file.is_relative_to(out_directory) or out_file.is_symlink():
-            return None
+        source_stem = re.sub(r"[^A-Za-z0-9._-]", "_", raw_stem).replace("..", "_").strip("._") or "evidence"
+        candidate = out_directory / f"{source_stem}_carved_0x{terminal_offset:X}.{p_ext}"
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink output path: {candidate}")
+        out_file = candidate.resolve()
+        if not out_file.is_relative_to(out_directory):
+            raise ValueError(f"Refusing path traversal outside destination: {candidate}")
+
+        chunk_size = max(1, min(reader.max_read_size, 1024 * 1024))
+        hasher = hashlib.sha256()
+        pos = terminal_offset
+        remaining = actual_trailing_len
 
         with open(out_file, "wb") as f:
-            f.write(trailing_bytes)
+            while remaining > 0:
+                to_read = min(remaining, chunk_size)
+                chunk = reader.read_bytes(pos, to_read)
+                f.write(chunk)
+                hasher.update(chunk)
+                pos += to_read
+                remaining -= to_read
 
-        payload_hash = hashlib.sha256(trailing_bytes).hexdigest()
+        payload_hash = hasher.hexdigest()
 
         return CarvedPayload(
             source_file=str(reader.path) if reader.path else "memory_stream",
             output_path=str(out_file),
             offset=terminal_offset,
-            size=trailing_len,
+            size=actual_trailing_len,
             payload_type=p_name,
             sha256=payload_hash,
         )

@@ -56,7 +56,10 @@ class ArtefactExtractor:
     ) -> List[ExtractedItem]:
         """Extracts all requested artefacts from the file into out_dir."""
         p = Path(file_path).resolve()
-        destination = Path(out_dir).resolve()
+        out_raw = Path(out_dir)
+        if out_raw.is_symlink():
+            raise ValueError(f"Refusing to extract into symlink directory: {out_raw}")
+        destination = out_raw.resolve()
         destination.mkdir(parents=True, exist_ok=True)
         extracted: List[ExtractedItem] = []
 
@@ -74,7 +77,7 @@ class ArtefactExtractor:
             raw_bytes = reader.get_all_bytes() if include_preview else b""
             carved = PayloadCarver.carve_trailing_payload(reader, units, destination) if include_payload else None
 
-        stem = re.sub(r"[^A-Za-z0-9._-]", "_", p.stem) or "evidence"
+        stem = cls._sanitize_component(p.stem, "evidence")
 
         if include_thumbnail:
             for b in blocks:
@@ -82,7 +85,7 @@ class ArtefactExtractor:
                     thumb = ThumbnailExtractor.extract_from_exif_block(b)
                     if thumb and thumb.data:
                         ext = "jpg" if thumb.format_type == "JPEG" else "bin"
-                        thumb_file = destination / f"{stem}_thumbnail_0x{thumb.offset:X}.{ext}"
+                        thumb_file = cls._safe_target(destination, f"{stem}_thumbnail_0x{thumb.offset:X}.{ext}")
                         thumb_file.write_bytes(thumb.data)
                         h = hashlib.sha256(thumb.data).hexdigest()
                         extracted.append(
@@ -99,7 +102,7 @@ class ArtefactExtractor:
         if include_preview:
             prev_data = PreviewExtractor.extract_preview(raw_bytes)
             if prev_data:
-                prev_file = destination / f"{stem}_embedded_preview.jpg"
+                prev_file = cls._safe_target(destination, f"{stem}_embedded_preview.jpg")
                 prev_file.write_bytes(prev_data)
                 h = hashlib.sha256(prev_data).hexdigest()
                 extracted.append(
@@ -116,7 +119,7 @@ class ArtefactExtractor:
                 if b.kind == "MPF":
                     mpf_list = MpfExtractor.extract_from_mpf_block(b)
                     for idx, mpf_img in enumerate(mpf_list):
-                        mpf_file = destination / f"{stem}_mpf_frame_{idx + 1}.bin"
+                        mpf_file = cls._safe_target(destination, f"{stem}_mpf_frame_{idx + 1}.bin")
                         mpf_file.write_bytes(b.raw_bytes)
                         h = hashlib.sha256(b.raw_bytes).hexdigest()
                         extracted.append(
@@ -146,10 +149,8 @@ class ArtefactExtractor:
             for idx, b in enumerate(blocks):
                 if b.kind == "EMBEDDED_IMAGE":
                     raw_img_name = Path(b.source_unit).name if b.source_unit else f"image_{idx + 1}.png"
-                    img_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_img_name) or f"image_{idx + 1}.png"
-                    m_file = (destination / f"{stem}_{img_name}").resolve()
-                    if not m_file.is_relative_to(destination):
-                        continue
+                    img_name = cls._sanitize_component(raw_img_name, f"image_{idx + 1}.png")
+                    m_file = cls._safe_target(destination, f"{stem}_{idx + 1}_{img_name}")
                     m_file.write_bytes(b.raw_bytes)
                     h = hashlib.sha256(b.raw_bytes).hexdigest()
                     extracted.append(
@@ -166,10 +167,8 @@ class ArtefactExtractor:
 
                 if b.kind == "OFFICE_SPEAKER_NOTES":
                     raw_note_name = Path(b.source_unit).stem if b.source_unit else f"note_{idx + 1}"
-                    note_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_note_name) or f"note_{idx + 1}"
-                    n_file = (destination / f"{stem}_{note_name}.txt").resolve()
-                    if not n_file.is_relative_to(destination):
-                        continue
+                    note_name = cls._sanitize_component(raw_note_name, f"note_{idx + 1}")
+                    n_file = cls._safe_target(destination, f"{stem}_{idx + 1}_{note_name}.txt")
                     n_file.write_bytes(b.raw_bytes)
                     h = hashlib.sha256(b.raw_bytes).hexdigest()
                     extracted.append(
@@ -201,7 +200,7 @@ class ArtefactExtractor:
                     "office_app_properties": "xml",
                 }
                 m_ext = ext_map.get(kind_clean, "bin")
-                m_file = destination / f"{stem}_meta_{idx + 1}_{kind_clean}_0x{b.offset:X}.{m_ext}"
+                m_file = cls._safe_target(destination, f"{stem}_meta_{idx + 1}_{kind_clean}_0x{b.offset:X}.{m_ext}")
                 m_file.write_bytes(b.raw_bytes)
                 h = hashlib.sha256(b.raw_bytes).hexdigest()
                 extracted.append(
@@ -220,7 +219,7 @@ class ArtefactExtractor:
             cy = int(crop_coords["y"])
             cw = int(crop_coords.get("width", 200))
             ch = int(crop_coords.get("height", 200))
-            crop_file = destination / f"{stem}_crop_x{cx}_y{cy}_{cw}x{ch}.png"
+            crop_file = cls._safe_target(destination, f"{stem}_crop_x{cx}_y{cy}_{cw}x{ch}.png")
 
             res = SandboxRunner.run_decode_tasks(
                 p,
@@ -237,7 +236,7 @@ class ArtefactExtractor:
             if res.get("success") and "tasks" in res:
                 crop_info = res["tasks"].get("crop", {})
                 pixel_info = res["tasks"].get("pixel_at_xy", {})
-                if crop_file.exists():
+                if crop_file.exists() and not crop_file.is_symlink():
                     crop_bytes = crop_file.read_bytes()
                     h = hashlib.sha256(crop_bytes).hexdigest()
                     extracted.append(
@@ -258,3 +257,20 @@ class ArtefactExtractor:
                     )
 
         return extracted
+
+    @staticmethod
+    def _sanitize_component(raw: str, fallback: str) -> str:
+        cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", raw or "")
+        cleaned = cleaned.replace("..", "_").strip("._")
+        return cleaned or fallback
+
+    @staticmethod
+    def _safe_target(destination: Path, filename: str) -> Path:
+        dest_resolved = destination.resolve()
+        candidate = dest_resolved / filename
+        if candidate.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink target: {candidate}")
+        resolved = candidate.resolve()
+        if not resolved.is_relative_to(dest_resolved):
+            raise ValueError(f"Refusing path traversal outside destination: {candidate}")
+        return resolved

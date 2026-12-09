@@ -986,10 +986,10 @@ class GeoLocator:
 
         checked_count = 0
         for feat in features:
-            geom = feat.get("geometry", {})
+            geom = feat.get("geometry") or {}
             g_type = geom.get("type", "")
-            coords = geom.get("coordinates", [])
-            props = feat.get("properties", {})
+            coords = geom.get("coordinates") or []
+            props = feat.get("properties") or {}
             feat_name = props.get("name") or props.get("title") or f"Feature_{checked_count + 1}"
 
             if g_type == "Polygon":

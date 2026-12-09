@@ -10,6 +10,18 @@ from datetime import datetime, timezone
 from imgint.core.model.record import AnalysisRecord
 
 
+def _safe_json_for_script(obj: Any) -> str:
+    """Safely serialize a Python object to JSON for embedding inside HTML <script> tags."""
+    return (
+        json.dumps(obj)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
 class CaseDossierGenerator:
     """Generates standalone, interactive, dark-mode HTML case dossiers with embedded maps and KPI analytics."""
 
@@ -49,6 +61,7 @@ class CaseDossierGenerator:
                 badge_class = "badge-synthetic"
                 badge_text = "AI / Synthetic"
             elif "ENCRYPTED" in rating or "SCRAMBLED" in rating:
+                tampered_count += 1
                 badge_class = "badge-tampered"
                 badge_text = "Encrypted Carrier"
             else:
@@ -113,8 +126,8 @@ class CaseDossierGenerator:
             })
 
         generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        gps_json = json.dumps(gps_points).replace('</', r'<\/')
-        rows_json = json.dumps(table_rows_data)
+        gps_json = _safe_json_for_script(gps_points)
+        rows_json = _safe_json_for_script(table_rows_data)
         safe_case_title = html.escape(case_title)
 
         html_content = f"""<!DOCTYPE html>

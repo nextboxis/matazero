@@ -185,7 +185,8 @@ def process_decode_tasks(input_data: Dict[str, Any]) -> Dict[str, Any]:
                     with Image.open(compare_path) as raw2:
                         img2 = raw2.convert("RGB")
                     try:
-                        if img2.size != (width, height):
+                        dimensions_match = img2.size == (width, height)
+                        if not dimensions_match:
                             img2 = img2.resize((width, height))
                         arr1 = np.array(img_rgb, dtype=np.int16)
                         arr2 = np.array(img2, dtype=np.int16)
@@ -198,7 +199,8 @@ def process_decode_tasks(input_data: Dict[str, Any]) -> Dict[str, Any]:
                     mse = float(np.mean(diff.astype(np.float64) ** 2))
                     max_d = int(np.max(diff))
                     results["tasks"]["pixel_diff"] = {
-                        "identical_pixels": bool(altered_pixels == 0),
+                        "dimensions_match": dimensions_match,
+                        "identical_pixels": bool(altered_pixels == 0 and dimensions_match),
                         "altered_pixels_count": altered_pixels,
                         "altered_pixels_pct": altered_pct,
                         "mean_squared_error": round(mse, 4),
@@ -249,17 +251,36 @@ def process_decode_tasks(input_data: Dict[str, Any]) -> Dict[str, Any]:
                 try:
                     if crop_out:
                         raw_crop_str = str(crop_out)
-                        if ".." in Path(raw_crop_str).parts:
-                            raise ValueError("Path traversal sequence '..' is not permitted in crop_out_path")
                         cand_p = Path(raw_crop_str)
+                        if ".." in cand_p.parts:
+                            raise ValueError("Path traversal sequence '..' is not permitted in crop_out_path")
+                        allowed_base = input_data.get("allowed_out_dir") or input_data.get("allowed_output_dir")
+                        if allowed_base:
+                            allowed_root = Path(str(allowed_base)).resolve()
+                        elif file_path:
+                            allowed_root = Path(str(file_path)).resolve().parent
+                        else:
+                            allowed_root = Path.cwd().resolve()
+
                         if cand_p.is_symlink() or (hasattr(cand_p, "is_junction") and cand_p.is_junction()):
                             raise ValueError("Symlink or junction target is not permitted in crop_out_path")
+                        if cand_p.parent.is_symlink() or (hasattr(cand_p.parent, "is_junction") and cand_p.parent.is_junction()):
+                            raise ValueError("Symlink or junction parent directory is not permitted in crop_out_path")
+
+                        check_dir = cand_p.parent
+                        while check_dir != check_dir.parent:
+                            try:
+                                if check_dir.resolve() == allowed_root:
+                                    break
+                            except OSError:
+                                break
+                            if check_dir.is_symlink() or (hasattr(check_dir, "is_junction") and check_dir.is_junction()):
+                                raise ValueError("Symlink or junction parent directory is not permitted in crop_out_path")
+                            check_dir = check_dir.parent
+
                         out_p = cand_p.resolve()
-                        allowed_base = input_data.get("allowed_output_dir")
-                        if allowed_base:
-                            base_p = Path(str(allowed_base)).resolve()
-                            if not out_p.is_relative_to(base_p):
-                                raise ValueError("crop_out_path escapes allowed output directory")
+                        if not out_p.is_relative_to(allowed_root):
+                            raise ValueError("crop_out_path escapes allowed output directory")
                         if out_p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
                             raise ValueError(f"Unsupported crop output extension: {out_p.suffix}")
                         out_p.parent.mkdir(parents=True, exist_ok=True)
