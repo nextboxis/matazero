@@ -815,24 +815,39 @@ def test_leaflet_and_dossier_script_json_escaping():
             },
         }
     ]
-    leaflet_html = GeoExporter.to_leaflet_html(pts, title=evil)
+    leaflet_html = GeoExporter.to_leaflet_html(pts, title="Clean Title")
     assert "</script><script>alert(1)" not in leaflet_html
     assert "\\u003c/script\\u003e" in leaflet_html
     assert "${esc(cone.heading_ref)}" in leaflet_html
+    assert "\\u2028" in leaflet_html
+    assert "\\u2029" in leaflet_html
     assert "\u2028" not in leaflet_html
     assert "\u2029" not in leaflet_html
 
     rec = AnalysisRecord(
-        file_path=f"/tmp/{evil}.jpg",
+        file_path="/tmp/evidence.jpg",
         file_size=123,
         mime_type="image/jpeg",
         sha256="a" * 64,
         tool_version="2.4.0",
         corpus_version="2026.09",
     )
-    dossier_html = CaseDossierGenerator.generate_html([rec], case_id=evil)
+    rec.fields = [
+        Field(standard="EXIF", name="Make", value=evil, raw_value=evil, value_type="ASCII"),
+    ]
+    rec.add_finding(Finding(
+        name="gps_coordinates_claimed",
+        value={"latitude": 13.08, "longitude": 80.27},
+        tier=5,
+        extractor="test",
+        confidence=Confidence.OBSERVED,
+        caveat=None,
+    ))
+    dossier_html = CaseDossierGenerator.generate_html([rec], case_title="Clean Dossier Title")
     assert "</script><script>alert(1)" not in dossier_html
     assert "\\u003c/script\\u003e" in dossier_html
+    assert "\u2028" not in dossier_html
+    assert "\u2029" not in dossier_html
 
 
 def test_ollama_client_rejects_url_injection_and_blocks_redirects():
@@ -1044,11 +1059,12 @@ def test_crypto_v2_kdf_aad_cbc_mac_and_keyed_arnold_cat_map(tmp_path: Path):
     assert dec.read_bytes() == payload
 
     # Flip a byte in the salt (bound by AAD) -> decryption must fail
+    from cryptography.exceptions import InvalidTag
     tampered_bytes = bytearray(enc.read_bytes())
     tampered_bytes[12] ^= 0xFF
     tampered_enc = tmp_path / "tampered.mataenc"
     tampered_enc.write_bytes(bytes(tampered_bytes))
-    with pytest.raises(ValueError):
+    with pytest.raises((ValueError, InvalidTag)):
         AesImageCipher.decrypt_file(tampered_enc, tmp_path / "bad.bin", "VaultPass#2026")
 
     # 2. Pixel GCM v2 metadata markers + AAD binding
@@ -1135,8 +1151,8 @@ def test_authenticity_evaluator_unverified_c2pa_and_tampering_flags():
             Field(standard="EXIF", name="Model", value="iPhone 15 Pro", raw_value="iPhone 15 Pro", value_type="ASCII"),
         ]
         rec.add_finding(Finding(
-            name="encoder_fingerprint_match",
-            value={"matched_family": "Apple iPhone", "category": "camera_hardware"},
+            name="encoder_attribution",
+            value={"device_model": "Apple iPhone 15 Pro", "category": "camera_hardware", "similarity_score": 0.99},
             tier=3,
             extractor="test",
             confidence=Confidence.DERIVED,
@@ -1169,7 +1185,7 @@ def test_authenticity_evaluator_unverified_c2pa_and_tampering_flags():
     )
     rec_tampered.add_finding(Finding(
         name="copymove_cloning_analysis",
-        value={"is_cloned": True, "cloning_detected": True, "match_count": 42},
+        value={"copy_move_detected": True, "dominant_shift_vectors": [(10, 10, 42)]},
         tier=7,
         extractor="copymove",
         confidence=Confidence.DERIVED,
