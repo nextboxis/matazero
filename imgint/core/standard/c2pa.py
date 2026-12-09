@@ -22,7 +22,18 @@ class C2paParser(BlockParser):
         diagnostics: List[Diagnostic] = []
 
         data = block.raw_bytes
-        has_jumbf = b"jumb" in data or b"c2pa" in data
+        has_jumbf = b"jumb" in data or b"c2pa" in data or b"c2ma" in data
+        if not has_jumbf:
+            diagnostics.append(
+                Diagnostic(
+                    level="info",
+                    message="APP11/JUMBF block does not contain valid C2PA/JUMBF signatures; skipping C2PA claim.",
+                    source="c2pa_parser",
+                    offset=block.offset,
+                )
+            )
+            return fields, findings, diagnostics
+
         claim_generator = "Unknown"
         actions_found: List[str] = []
 
@@ -50,9 +61,9 @@ class C2paParser(BlockParser):
             if act in data:
                 actions_found.append(act.decode("ascii"))
 
-        signer_info = "Self-contained assertion"
+        signer_info = "Unverified self-contained assertion (COSE/X.509 signature not cryptographically verified)"
         if b"CN=" in data or b"OU=" in data:
-            signer_info = "X.509 Certificate Chain Present"
+            signer_info = "X.509 Certificate Material Present (Cryptographic trust chain NOT verified offline)"
 
         fields.append(
             Field(
@@ -85,6 +96,7 @@ class C2paParser(BlockParser):
                 name="c2pa_manifest_presence",
                 value={
                     "present": True,
+                    "signature_verified": False,
                     "box_type": "jumb",
                     "claim_generator": claim_generator,
                     "actions_history": actions_found,
@@ -94,7 +106,7 @@ class C2paParser(BlockParser):
                 tier=1,
                 extractor="c2pa_parser",
                 confidence=Confidence.OBSERVED,
-                caveat="C2PA assertions record claims by the signing tool; cryptographic trust depends on valid root certificates.",
+                caveat="C2PA manifest presence observed, but cryptographic COSE signature and X.509 trust-chain validation are not performed; an attacker can inject unverified JUMBF headers.",
                 provenance=Provenance(
                     source_layer="standard",
                     extractor="c2pa_parser",

@@ -70,8 +70,22 @@ class ForensicComparator:
         size_delta = size_b - size_a
         sha_match = (rec_a.sha256 == rec_b.sha256)
 
-        data_hash_a = next((f.value.get("pure_data_sha256") for f in rec_a.findings if f.name == "cryptographic_hashes" and isinstance(f.value, dict)), None)
-        data_hash_b = next((f.value.get("pure_data_sha256") for f in rec_b.findings if f.name == "cryptographic_hashes" and isinstance(f.value, dict)), None)
+        data_hash_a = rec_a.data_stream_sha256 or next(
+            (
+                f.value if isinstance(f.value, str) else f.value.get("pure_data_sha256")
+                for f in rec_a.findings
+                if f.name in ("image_data_stream_sha256", "cryptographic_hashes")
+            ),
+            None,
+        )
+        data_hash_b = rec_b.data_stream_sha256 or next(
+            (
+                f.value if isinstance(f.value, str) else f.value.get("pure_data_sha256")
+                for f in rec_b.findings
+                if f.name in ("image_data_stream_sha256", "cryptographic_hashes")
+            ),
+            None,
+        )
         data_match = bool(data_hash_a and data_hash_b and data_hash_a == data_hash_b)
 
         phash_data_a = next((f.value for f in rec_a.findings if f.name == "perceptual_hashes" and isinstance(f.value, dict)), {})
@@ -100,7 +114,9 @@ class ForensicComparator:
         )
         pixel_diff = None
         if sandbox_res.get("success") and "tasks" in sandbox_res:
-            pixel_diff = sandbox_res["tasks"].get("pixel_diff")
+            cand = sandbox_res["tasks"].get("pixel_diff")
+            if isinstance(cand, dict) and "error" not in cand:
+                pixel_diff = cand
 
         verdict, reasons = cls._evaluate_verdict(
             sha_match=sha_match,
@@ -158,16 +174,19 @@ class ForensicComparator:
 
     @classmethod
     def _diff_dqt(cls, rec_a: AnalysisRecord, rec_b: AnalysisRecord) -> Tuple[Optional[float], Optional[float]]:
-        dqt_a = None
-        dqt_b = None
-        for u in rec_a.structural_units:
-            if u.name == "DQT" and u.payload:
-                dqt_a = list(u.payload)
-                break
-        for u in rec_b.structural_units:
-            if u.name == "DQT" and u.payload:
-                dqt_b = list(u.payload)
-                break
+        from imgint.core.fingerprint.dqt import DqtExtractor
+
+        def _extract_values(rec: AnalysisRecord) -> Optional[List[int]]:
+            for u in rec.structural_units:
+                if u.name == "DQT" and u.payload:
+                    tables = DqtExtractor.extract_from_dqt_payload(u.payload)
+                    if tables:
+                        return [v for t in tables for v in t.values]
+                    return list(u.payload)
+            return None
+
+        dqt_a = _extract_values(rec_a)
+        dqt_b = _extract_values(rec_b)
 
         if not dqt_a or not dqt_b:
             return None, None
@@ -204,7 +223,7 @@ class ForensicComparator:
             reasons.append("Pixel values are 100% identical; differences exist only in container encapsulation, compression tables, or metadata.")
             return "CONTAINER_OR_RECOMPRESS_IDENTICAL_PIXELS", reasons
 
-        if pixel_diff:
+        if pixel_diff and "error" not in pixel_diff:
             altered_pct = pixel_diff.get("altered_pixels_pct", 0.0)
             ssim = pixel_diff.get("estimated_ssim", 0.0)
 
@@ -212,10 +231,11 @@ class ForensicComparator:
                 reasons.append(f"Localized pixel alteration detected: {altered_pct}% of pixels differ (SSIM: {ssim}). Potential localized edit, watermark insertion, or splicing.")
                 return "LOCALIZED_TAMPERING_OR_EDIT", reasons
             elif ssim > 0.85 and (phash_dist is not None and phash_dist <= 10):
-                reasons.append(f"Visually similar re-compression / re-encoding: SSIM is {ssim} and pHash Hamming distance is {phash_dist or 0}.")
+                reasons.append(f"Visually similar re-compression / re-encoding: SSIM is {ssim} and pHash Hamming distance is {phash_dist}.")
                 return "VISUALLY_SIMILAR_RECOMPRESSION", reasons
             else:
-                reasons.append(f"Significant visual differences: {altered_pct}% pixels differ (SSIM: {ssim}, pHash distance: {phash_dist or 'N/A'}).")
+                ph_disp = phash_dist if phash_dist is not None else "N/A"
+                reasons.append(f"Significant visual differences: {altered_pct}% pixels differ (SSIM: {ssim}, pHash distance: {ph_disp}).")
                 return "DISTINCT_OR_HEAVILY_ALTERED_IMAGES", reasons
 
         if phash_dist is not None:

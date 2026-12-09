@@ -15,7 +15,6 @@ class HtmlReportRenderer:
     @classmethod
     def render_html(cls, record: AnalysisRecord) -> str:
         """Render a single AnalysisRecord into an interactive HTML dossier."""
-        rec_json = html.escape(json.dumps(record.to_dict(), indent=2))
         file_name = html.escape(record.file_path.split("/")[-1].split("\\")[-1])
         sha_short = html.escape(record.sha256[:16] + "...")
 
@@ -24,10 +23,13 @@ class HtmlReportRenderer:
             if 1 <= f.tier <= 7:
                 tiers[f.tier].append(f)
 
-        solar_finding = next((f for f in record.findings if f.name in ("solar_position_expected", "solar_chronolocation_angles")), None)
+        solar_finding = next((f for f in record.findings if f.name in ("solar_position_expected", "solar_chronolocation_angles", "solar_chronolocation_claimed")), None)
         if solar_finding and isinstance(solar_finding.value, dict):
-            solar_azimuth = float(solar_finding.value.get("solar_azimuth_degrees") or solar_finding.value.get("solar_azimuth_deg", 180.0))
-            solar_elevation = float(solar_finding.value.get("solar_elevation_degrees") or solar_finding.value.get("solar_elevation_deg", 45.0))
+            sv = solar_finding.value
+            az_raw = sv.get("solar_azimuth_degrees") if sv.get("solar_azimuth_degrees") is not None else sv.get("solar_azimuth_deg", 180.0)
+            el_raw = sv.get("solar_elevation_degrees") if sv.get("solar_elevation_degrees") is not None else sv.get("solar_elevation_deg", 45.0)
+            solar_azimuth = float(az_raw if az_raw is not None else 180.0)
+            solar_elevation = float(el_raw if el_raw is not None else 45.0)
             has_solar = True
         else:
             solar_azimuth = 180.0
@@ -75,7 +77,8 @@ class HtmlReportRenderer:
                 else "INCONCLUSIVE (METADATA STRIPPED)"
             )
         )
-        conf_score = int(verdict.get("confidence_score", 0.5) * 100)
+        raw_conf = verdict.get("confidence_score", 0.5)
+        conf_score = int(float(raw_conf if raw_conf is not None else 0.5) * 100)
         risk = html.escape(str(verdict.get("risk_level", "LOW")))
         safe_place = html.escape(str(place)) if place else None
         safe_lat = html.escape(str(lat)) if lat is not None else ""

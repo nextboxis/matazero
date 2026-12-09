@@ -3,6 +3,7 @@
 from __future__ import annotations
 import logging
 import math
+import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -117,6 +118,8 @@ class StegoInspector:
         saved_files = []
         if save_bitplanes_dir:
             out_dir = Path(save_bitplanes_dir)
+            if out_dir.is_symlink():
+                raise ValueError(f"Refusing to write bitplanes to symlink directory: {out_dir}")
             out_dir.mkdir(parents=True, exist_ok=True)
             saved_files = cls._export_bitplane_images(p, out_dir)
 
@@ -135,14 +138,36 @@ class StegoInspector:
         )
 
     @classmethod
+    def _sanitize_stem(cls, stem: str) -> str:
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("._")
+        if not safe:
+            safe = "image"
+        return safe[:120]
+
+    @classmethod
     def _export_bitplane_images(cls, src_path: Path, out_dir: Path) -> List[str]:
+        if out_dir.is_symlink():
+            raise ValueError(f"Refusing to write bitplanes to symlink directory: {out_dir}")
+
         saved = []
         try:
             from PIL import Image
             import numpy as np
-            img = Image.open(src_path).convert("RGB")
-            arr = np.array(img)
-            base_name = src_path.stem
+
+            Image.MAX_IMAGE_PIXELS = 64_000_000
+            with Image.open(src_path) as raw_img:
+                if raw_img.width * raw_img.height > 64_000_000:
+                    raise ValueError(
+                        f"Image dimensions ({raw_img.width}x{raw_img.height}) exceed bitplane export cap (64,000,000 pixels)."
+                    )
+                img = raw_img.convert("RGB")
+            try:
+                arr = np.array(img)
+            finally:
+                img.close()
+
+            base_name = cls._sanitize_stem(src_path.stem)
+            resolved_out_dir = out_dir.resolve()
 
             for c_idx, c_name in enumerate(["red", "green", "blue"]):
                 for p in [0, 7]:
@@ -150,8 +175,14 @@ class StegoInspector:
                     plane_img = Image.fromarray(bit_plane.astype(np.uint8), mode="L")
                     f_name = f"{base_name}_{c_name}_plane{p}.png"
                     dest = out_dir / f_name
+                    if dest.is_symlink():
+                        raise ValueError(f"Refusing to overwrite symlink output path: {dest}")
+                    if dest.resolve().parent != resolved_out_dir:
+                        raise ValueError(f"Refusing to write bitplane outside output directory: {dest}")
                     plane_img.save(dest)
                     saved.append(str(dest))
+        except ValueError:
+            raise
         except Exception as e:
             logger.warning("Failed to export bitplane images for %s: %s", src_path, e)
         return saved

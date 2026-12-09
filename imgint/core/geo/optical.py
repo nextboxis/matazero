@@ -148,6 +148,7 @@ class OpticalRayCaster:
 
         polygon: List[Tuple[float, float]] = [(lat, lon)]
 
+        num_arc_points = max(1, int(num_arc_points))
         span = hfov
         for i in range(num_arc_points + 1):
             fraction = i / float(num_arc_points)

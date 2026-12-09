@@ -89,8 +89,10 @@ def process_decode_tasks(input_data: Dict[str, Any]) -> Dict[str, Any]:
                 buffer = io.BytesIO()
                 img_rgb.save(buffer, "JPEG", quality=90)
                 buffer.seek(0)
-                recompressed = Image.open(buffer).convert("RGB")
+                with Image.open(buffer) as re_raw:
+                    recompressed = re_raw.convert("RGB")
                 diff = np.abs(np.array(img_rgb, dtype=np.int16) - np.array(recompressed, dtype=np.int16))
+                recompressed.close()
                 max_diff = int(np.max(diff))
                 avg_diff = float(np.mean(diff))
                 results["tasks"]["ela"] = {
@@ -180,11 +182,15 @@ def process_decode_tasks(input_data: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 compare_path = input_data.get("compare_file_path")
                 if compare_path and os.path.exists(compare_path):
-                    img2 = Image.open(compare_path).convert("RGB")
-                    if img2.size != (width, height):
-                        img2 = img2.resize((width, height))
-                    arr1 = np.array(img_rgb, dtype=np.int16)
-                    arr2 = np.array(img2, dtype=np.int16)
+                    with Image.open(compare_path) as raw2:
+                        img2 = raw2.convert("RGB")
+                    try:
+                        if img2.size != (width, height):
+                            img2 = img2.resize((width, height))
+                        arr1 = np.array(img_rgb, dtype=np.int16)
+                        arr2 = np.array(img2, dtype=np.int16)
+                    finally:
+                        img2.close()
                     diff = np.abs(arr1 - arr2)
                     altered_pixels = int(np.sum(np.any(diff > 0, axis=-1)))
                     total_pixels = width * height
@@ -231,21 +237,35 @@ def process_decode_tasks(input_data: Dict[str, Any]) -> Dict[str, Any]:
                 h = int(input_data.get("height", 100))
                 crop_out = input_data.get("crop_out_path")
 
-                box_x1 = max(0, min(width - 1, x))
-                box_y1 = max(0, min(height - 1, y))
-                box_x2 = max(box_x1 + 1, min(width, x + w))
-                box_y2 = max(box_y1 + 1, min(height, y + h))
+                if w <= 0 or h <= 0 or x < 0 or y < 0 or x >= width or y >= height:
+                    raise ValueError(f"Invalid crop bounds ({x}, {y}, {w}x{h}) for image ({width}x{height})")
+
+                box_x1 = x
+                box_y1 = y
+                box_x2 = min(width, x + w)
+                box_y2 = min(height, y + h)
 
                 cropped_img = img_rgb.crop((box_x1, box_y1, box_x2, box_y2))
-                if crop_out:
-                    raw_crop_str = str(crop_out)
-                    if ".." in Path(raw_crop_str).parts:
-                        raise ValueError("Path traversal sequence '..' is not permitted in crop_out_path")
-                    out_p = Path(raw_crop_str).resolve()
-                    if out_p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
-                        raise ValueError(f"Unsupported crop output extension: {out_p.suffix}")
-                    out_p.parent.mkdir(parents=True, exist_ok=True)
-                    cropped_img.save(out_p)
+                try:
+                    if crop_out:
+                        raw_crop_str = str(crop_out)
+                        if ".." in Path(raw_crop_str).parts:
+                            raise ValueError("Path traversal sequence '..' is not permitted in crop_out_path")
+                        cand_p = Path(raw_crop_str)
+                        if cand_p.is_symlink() or (hasattr(cand_p, "is_junction") and cand_p.is_junction()):
+                            raise ValueError("Symlink or junction target is not permitted in crop_out_path")
+                        out_p = cand_p.resolve()
+                        allowed_base = input_data.get("allowed_output_dir")
+                        if allowed_base:
+                            base_p = Path(str(allowed_base)).resolve()
+                            if not out_p.is_relative_to(base_p):
+                                raise ValueError("crop_out_path escapes allowed output directory")
+                        if out_p.suffix.lower() not in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                            raise ValueError(f"Unsupported crop output extension: {out_p.suffix}")
+                        out_p.parent.mkdir(parents=True, exist_ok=True)
+                        cropped_img.save(out_p)
+                finally:
+                    cropped_img.close()
 
                 results["tasks"]["crop"] = {
                     "x": x,

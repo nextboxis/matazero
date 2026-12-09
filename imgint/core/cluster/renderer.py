@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.tree import Tree
 from rich.panel import Panel
 from rich.text import Text
@@ -35,20 +36,20 @@ class ClusterRenderer:
         root_tree = Tree(f"[bold]Evidence Fleet Hierarchy ({report.total_images} Assets)[/bold]")
 
         for c in report.clusters:
-            c_node = root_tree.add(f"[bold green]{c.cluster_label}[/bold green] [dim]({c.item_count} items)[/dim]")
+            c_node = root_tree.add(f"[bold green]{markup_escape(c.cluster_label)}[/bold green] [dim]({c.item_count} items)[/dim]")
             for it in c.items:
                 status_color = "red" if it.is_outlier or it.risk_level == "HIGH" else "yellow" if it.risk_level == "MEDIUM" else "cyan"
                 extra_parts = []
                 if it.camera_model:
-                    extra_parts.append(it.camera_model)
+                    extra_parts.append(markup_escape(str(it.camera_model)))
                 if it.dqt_hash and it.dqt_hash != "no_dqt":
-                    extra_parts.append(f"DQT:{it.dqt_hash}")
+                    extra_parts.append(f"DQT:{markup_escape(str(it.dqt_hash))}")
                 if it.gps_coordinates:
                     extra_parts.append(f"GPS:{it.gps_coordinates[0]:.2f},{it.gps_coordinates[1]:.2f}")
                 extra_str = f" [dim]({', '.join(extra_parts)})[/dim]" if extra_parts else ""
                 
                 outlier_badge = " [bold red][OUTLIER][/bold red]" if it.is_outlier else ""
-                c_node.add(f"[{status_color}]{it.file_name}[/{status_color}]{outlier_badge}{extra_str}")
+                c_node.add(f"[{status_color}]{markup_escape(it.file_name)}[/{status_color}]{outlier_badge}{extra_str}")
 
         console.print(root_tree)
 

@@ -87,8 +87,63 @@ class JpegContainerReader(ContainerReader):
 
         in_scan = False
         eoi_found = False
+        rst_logged = 0
+        MAX_RST_UNITS = 64
+
+        def _skip_ff_fill(pos: int) -> int:
+            """Advance past consecutive 0xFF fill bytes in chunks to prevent O(N) single-byte DoS."""
+            chunk_size = 65536
+            while pos + 1 < size:
+                probe_len = min(chunk_size, size - (pos + 1))
+                chunk = reader.read_bytes(pos + 1, probe_len)
+                # Find first non-0xFF byte
+                stripped_len = len(chunk) - len(chunk.lstrip(b"\xFF"))
+                if stripped_len < probe_len:
+                    return pos + stripped_len
+                pos += probe_len
+            return pos
 
         while offset < size:
+            if in_scan:
+                # Fast entropy scan: skip 0xFF 0x00 byte-stuffing and 0xFF fill runs
+                # without burning unit_count budget on normal image scan data.
+                scan_pos = offset
+                found_marker = False
+                while scan_pos < size:
+                    next_ff = reader.find(b"\xFF", scan_pos)
+                    if next_ff == -1 or next_ff + 1 >= size:
+                        offset = size
+                        break
+                    ff_end = _skip_ff_fill(next_ff)
+                    if ff_end + 1 >= size:
+                        offset = size
+                        break
+                    next_byte = reader.read_u8(ff_end + 1)
+                    if next_byte == 0x00:
+                        scan_pos = ff_end + 2
+                        continue
+                    if 0xD0 <= next_byte <= 0xD7:
+                        if rst_logged < MAX_RST_UNITS:
+                            units.append(
+                                StructuralUnit(
+                                    name=f"RST{next_byte - 0xD0}",
+                                    offset=ff_end,
+                                    length=2,
+                                    data_offset=ff_end + 2,
+                                    data_length=0,
+                                    description=f"Restart Marker {next_byte - 0xD0}",
+                                )
+                            )
+                            rst_logged += 1
+                        scan_pos = ff_end + 2
+                        continue
+                    offset = ff_end
+                    in_scan = False
+                    found_marker = True
+                    break
+                if not found_marker:
+                    break
+
             try:
                 reader.check_unit_budget()
             except SourceBoundsError as e:
@@ -99,29 +154,21 @@ class JpegContainerReader(ContainerReader):
 
             b = reader.read_u8(offset)
             if b != 0xFF:
-                if in_scan:
-                    next_ff = reader.find(b"\xFF", offset)
-                    if next_ff == -1:
-                        break
-                    offset = next_ff
-                    continue
-                else:
-                    diagnostics.append(
-                        Diagnostic(
-                            level="warning",
-                            message=f"Expected marker prefix 0xFF at offset {offset}, got 0x{b:02X}",
-                            source="jpeg_reader",
-                            offset=offset,
-                        )
+                diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"Expected marker prefix 0xFF at offset {offset}, got 0x{b:02X}",
+                        source="jpeg_reader",
+                        offset=offset,
                     )
-                    next_ff = reader.find(b"\xFF", offset + 1)
-                    if next_ff == -1:
-                        break
-                    offset = next_ff
-                    continue
+                )
+                next_ff = reader.find(b"\xFF", offset + 1)
+                if next_ff == -1:
+                    break
+                offset = next_ff
+                continue
 
-            while offset + 1 < size and reader.read_u8(offset + 1) == 0xFF:
-                offset += 1
+            offset = _skip_ff_fill(offset)
 
             if offset + 1 >= size:
                 break
@@ -134,16 +181,18 @@ class JpegContainerReader(ContainerReader):
                 continue
 
             if 0xD0 <= marker <= 0xD7:
-                units.append(
-                    StructuralUnit(
-                        name=f"RST{marker - 0xD0}",
-                        offset=marker_offset,
-                        length=2,
-                        data_offset=marker_offset + 2,
-                        data_length=0,
-                        description=f"Restart Marker {marker - 0xD0}",
+                if rst_logged < MAX_RST_UNITS:
+                    units.append(
+                        StructuralUnit(
+                            name=f"RST{marker - 0xD0}",
+                            offset=marker_offset,
+                            length=2,
+                            data_offset=marker_offset + 2,
+                            data_length=0,
+                            description=f"Restart Marker {marker - 0xD0}",
+                        )
                     )
-                )
+                    rst_logged += 1
                 offset += 2
                 continue
 
@@ -294,15 +343,18 @@ class JpegContainerReader(ContainerReader):
                         )
                     )
             elif marker == 0xEB:
-                blocks.append(
-                    MetadataBlock(
-                        kind="C2PA",
-                        offset=data_offset,
-                        length=data_len,
-                        raw_bytes=payload_bytes,
-                        source_unit="APP11_C2PA",
+                # Only tag APP11 as C2PA when JUMBF/C2PA signatures are actually present
+                # (prevents false positives on JPEG XT / HDR gain-map APP11 segments).
+                if b"jumb" in payload_bytes or b"c2pa" in payload_bytes or b"c2ma" in payload_bytes:
+                    blocks.append(
+                        MetadataBlock(
+                            kind="C2PA",
+                            offset=data_offset,
+                            length=data_len,
+                            raw_bytes=payload_bytes,
+                            source_unit="APP11_C2PA",
+                        )
                     )
-                )
             elif marker == 0xE0:
                 if payload_bytes.startswith(b"JFIF\x00"):
                     blocks.append(

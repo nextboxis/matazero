@@ -102,9 +102,31 @@ class HashingAnalyzer(Analyzer):
                     return hashlib.sha256(entropy_slice).hexdigest()
 
         elif ctx.format_name == "PNG":
-            idat_payloads = [u.payload for u in ctx.structural_units if u.name == "IDAT" and u.payload]
-            if idat_payloads:
-                combined = b"".join(idat_payloads)
-                return hashlib.sha256(combined).hexdigest()
+            h = hashlib.sha256()
+            found_idat = False
+            for u in ctx.structural_units:
+                if u.name == "IDAT":
+                    if 0 <= u.data_offset and u.data_length > 0 and (u.data_offset + u.data_length) <= len(all_bytes):
+                        h.update(all_bytes[u.data_offset : u.data_offset + u.data_length])
+                        found_idat = True
+                    elif u.payload:
+                        h.update(u.payload)
+                        found_idat = True
+            if found_idat:
+                return h.hexdigest()
+
+        elif ctx.format_name == "WEBP":
+            h = hashlib.sha256()
+            found_vp8 = False
+            for u in ctx.structural_units:
+                if u.name in ("RIFF_VP8", "RIFF_VP8L", "RIFF_ALPH", "RIFF_ANMF"):
+                    if 0 <= u.data_offset and u.data_length > 0 and (u.data_offset + u.data_length) <= len(all_bytes):
+                        h.update(all_bytes[u.data_offset : u.data_offset + u.data_length])
+                        found_vp8 = True
+                    elif u.payload:
+                        h.update(u.payload)
+                        found_vp8 = True
+            if found_vp8:
+                return h.hexdigest()
 
         return None

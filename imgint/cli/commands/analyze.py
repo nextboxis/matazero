@@ -7,6 +7,7 @@ from typing import List, Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 
 from imgint.cli.commands._utils import (
@@ -78,9 +79,13 @@ def analyze(
 
     try:
         tier_set = {int(t.strip()) for t in tiers.split(",") if t.strip()}
+        if not tier_set or any(t < 1 or t > 7 for t in tier_set):
+            raise ValueError("tier out of range")
     except ValueError:
-        err_console.print("[red]Invalid --tiers value. Expected numbers separated by comma (e.g. 1,2,3)[/red]")
+        err_console.print("[red]Invalid --tiers value. Expected comma-separated numbers from 1 to 7 (e.g. 1,2,3)[/red]")
         sys.exit(2)
+
+    jobs = max(1, min(32, int(jobs)))
 
     pipeline = AnalysisPipeline(
         scope=auth_scope,
@@ -108,7 +113,7 @@ def analyze(
                     carved = PayloadCarver.carve_trailing_payload(reader, rec.structural_units, carve_dir)
                 if carved:
                     console.print(
-                        f"[green][OK] Carved {carved.payload_type} ({carved.size:,} B) from {target_path.name} -> [bold]{carved.output_path}[/bold][/green]"
+                        f"[green][OK] Carved {markup_escape(str(carved.payload_type))} ({carved.size:,} B) from {markup_escape(target_path.name)} -> [bold]{markup_escape(str(carved.output_path))}[/bold][/green]"
                     )
             return rec, None
         except EvidenceCustodyError as e:
@@ -116,6 +121,7 @@ def analyze(
         except Exception as e:
             return None, ("error", f"Analysis error for {target_path}: {e}")
 
+    custody_failure_msg: Optional[str] = None
     if jobs > 1 and len(resolved_targets) > 1:
         with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
             future_to_target = {executor.submit(_process_one, t): t for t in resolved_targets}
@@ -123,24 +129,29 @@ def analyze(
                 rec, err = fut.result()
                 if err:
                     if err[0] == "custody":
-                        err_console.print(f"[bold red]CRITICAL CUSTODY FAILURE (Exit 7): {err[1]}[/bold red]")
-                        sys.exit(ExitCode.CUSTODY_ERROR)
+                        custody_failure_msg = err[1]
+                        for pending in future_to_target:
+                            pending.cancel()
+                        break
                     else:
-                        err_console.print(f"[red]{err[1]}[/red]")
+                        err_console.print(f"[red]{markup_escape(str(err[1]))}[/red]")
                         has_error = True
                 elif rec:
                     if _apply_record_filter(rec, filter_expr):
                         _apply_field_selection(rec, select_fields)
                         records.append(rec)
+        if custody_failure_msg:
+            err_console.print(f"[bold red]CRITICAL CUSTODY FAILURE (Exit 7): {markup_escape(str(custody_failure_msg))}[/bold red]")
+            sys.exit(ExitCode.CUSTODY_ERROR)
     else:
         for target_path in resolved_targets:
             rec, err = _process_one(target_path)
             if err:
                 if err[0] == "custody":
-                    err_console.print(f"[bold red]CRITICAL CUSTODY FAILURE (Exit 7): {err[1]}[/bold red]")
+                    err_console.print(f"[bold red]CRITICAL CUSTODY FAILURE (Exit 7): {markup_escape(str(err[1]))}[/bold red]")
                     sys.exit(ExitCode.CUSTODY_ERROR)
                 else:
-                    err_console.print(f"[red]{err[1]}[/red]")
+                    err_console.print(f"[red]{markup_escape(str(err[1]))}[/red]")
                     has_error = True
             elif rec:
                 if _apply_record_filter(rec, filter_expr):
@@ -149,7 +160,7 @@ def analyze(
 
     if not records:
         if filter_expr:
-            console.print(f"[yellow]No records matched the filter criteria: '{filter_expr}'[/yellow]")
+            console.print(f"[yellow]No records matched the filter criteria: '{markup_escape(str(filter_expr))}'[/yellow]")
         return
 
     if deep_mode or out_fmt == "deep":
@@ -173,7 +184,7 @@ def analyze(
         table.add_column("Findings", justify="right")
         table.add_column("SHA-256", style="dim")
         for r in records:
-            table.add_row(r.file_path, r.mime_type, str(len(r.findings)), r.sha256[:16] + "...")
+            table.add_row(markup_escape(str(r.file_path)), markup_escape(str(r.mime_type)), str(len(r.findings)), r.sha256[:16] + "...")
         console.print(table)
         rendered = ""
     else:
@@ -186,8 +197,13 @@ def analyze(
 
     if rendered:
         if out_file:
-            Path(out_file).write_text(rendered, encoding="utf-8")
-            console.print(f"[green][OK] Output written to {out_file}[/green]")
+            out_p = Path(out_file)
+            if out_p.is_symlink():
+                err_console.print(f"[bold red]Refusing to overwrite symlink output path: {markup_escape(str(out_p))}[/bold red]")
+                sys.exit(ExitCode.GENERIC_ERROR)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(rendered, encoding="utf-8")
+            console.print(f"[green][OK] Output written to {markup_escape(str(out_file))}[/green]")
         else:
             print(rendered)
 

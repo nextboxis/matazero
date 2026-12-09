@@ -107,9 +107,7 @@ class TimelineReconstructor:
                 curr_event.time_delta_from_previous_sec = delta_sec
 
                 if prev_event.file_name > curr_event.file_name and delta_sec > 0:
-                    pass
-                elif prev_event.file_name < curr_event.file_name and delta_sec < 0:
-                    msg = f"Sequence Inversion: '{curr_event.file_name}' appears after '{prev_event.file_name}' alphabetically but has an earlier timestamp."
+                    msg = f"Sequence Inversion: '{curr_event.file_name}' precedes '{prev_event.file_name}' alphabetically despite having a later capture timestamp."
                     curr_event.anomalies.append(msg)
                     anomalies.append(msg)
 
@@ -238,14 +236,21 @@ class TimelineReconstructor:
     def _parse_datetime(cls, s: str, offset_str: Optional[str] = None) -> Optional[datetime]:
         clean = s.strip().split(".")[0]
         tz = timezone.utc
-        if offset_str and ":" in offset_str:
+        if offset_str:
             try:
-                sign = -1 if offset_str.startswith("-") else 1
-                parts = offset_str.lstrip("+-").split(":")
-                hrs = int(parts[0])
-                mins = int(parts[1])
-                tz = timezone(sign * timedelta(hours=hrs, minutes=mins))
-            except (ValueError, IndexError) as tz_err:
+                off_s = str(offset_str).strip()
+                sign = -1 if off_s.startswith("-") else 1
+                clean_off = off_s.lstrip("+-")
+                if ":" in clean_off:
+                    parts = clean_off.split(":")
+                    hrs = int(parts[0])
+                    mins = int(parts[1]) if len(parts) > 1 else 0
+                    tz = timezone(sign * timedelta(hours=hrs, minutes=mins))
+                elif len(clean_off) == 4 and clean_off.isdigit():
+                    hrs = int(clean_off[:2])
+                    mins = int(clean_off[2:])
+                    tz = timezone(sign * timedelta(hours=hrs, minutes=mins))
+            except (ValueError, IndexError, TypeError) as tz_err:
                 logger.debug("Failed parsing timezone offset %r: %s", offset_str, tz_err)
 
         for fmt in ("%Y:%m:%d %H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S"):

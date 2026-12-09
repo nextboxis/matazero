@@ -43,6 +43,7 @@ coverage.xml
 
 # Runtime evidence, logs, and artifacts
 evidence_store/
+reports/
 scratch/
 audit.jsonl
 cleaned.jpg

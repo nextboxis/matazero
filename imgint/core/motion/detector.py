@@ -75,7 +75,7 @@ class MotionPhotoDetector:
                 mv_offset_from_eof = int(offset_match.group(1))
                 if 0 < mv_offset_from_eof < total_size:
                     vid_start = total_size - mv_offset_from_eof
-                    if vid_start + 8 <= total_size:
+                    if vid_start + 12 <= total_size:
                         box_tag = reader.read_bytes(vid_start + 4, 4)
                         if box_tag == b"ftyp":
                             brand = reader.read_bytes(vid_start + 8, 4).decode("ascii", errors="replace")
@@ -87,7 +87,8 @@ class MotionPhotoDetector:
                             info.xmp_attributes = xmp_attrs
                             return info
 
-            raw_bytes = reader.get_all_bytes()
+            scan_len = min(total_size, reader.max_read_size)
+            raw_bytes = reader.read_bytes(0, scan_len)
             ftyp_idx = 0
             while True:
                 ftyp_pos = raw_bytes.find(b"ftyp", ftyp_idx)
@@ -95,17 +96,18 @@ class MotionPhotoDetector:
                     break
                 if ftyp_pos >= 4:
                     box_start = ftyp_pos - 4
-                    box_len = struct.unpack(">I", raw_bytes[box_start:box_start + 4])[0]
-                    if 8 <= box_len <= (total_size - box_start):
-                        brand = raw_bytes[ftyp_pos + 4:ftyp_pos + 8].decode("ascii", errors="replace")
-                        if brand.strip() in ("mp41", "mp42", "isom", "iso2", "avc1", "qt  ", "MSNV"):
-                            info.is_motion_photo = True
-                            info.motion_type = "GENERIC_EMBEDDED_MP4"
-                            info.video_offset = box_start
-                            info.video_size_bytes = total_size - box_start
-                            info.video_codec_brand = brand
-                            info.xmp_attributes = xmp_attrs
-                            return info
+                    if box_start > 0 and ftyp_pos + 8 <= len(raw_bytes):
+                        box_len = struct.unpack(">I", raw_bytes[box_start:box_start + 4])[0]
+                        if 8 <= box_len <= (total_size - box_start):
+                            brand = raw_bytes[ftyp_pos + 4:ftyp_pos + 8].decode("ascii", errors="replace")
+                            if brand in ("mp41", "mp42", "isom", "iso2", "avc1", "qt  ", "MSNV"):
+                                info.is_motion_photo = True
+                                info.motion_type = "GENERIC_EMBEDDED_MP4"
+                                info.video_offset = box_start
+                                info.video_size_bytes = total_size - box_start
+                                info.video_codec_brand = brand
+                                info.xmp_attributes = xmp_attrs
+                                return info
                 ftyp_idx = ftyp_pos + 4
 
         return info

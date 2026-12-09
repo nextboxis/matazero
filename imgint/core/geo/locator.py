@@ -51,6 +51,7 @@ try:
 except Exception:
     _HAS_ASTRAL = False
 
+from imgint import __version__
 from .sqlite_engine import NaturalEarthDB, FacilityMatch, SQLiteGeocodeResult
 
 
@@ -238,7 +239,9 @@ class GeoLocator:
             return False
 
     @classmethod
-    def get_timezone(cls, lat: float, lon: float) -> Optional[str]:
+    def get_timezone(
+        cls, lat: float, lon: float, _allow_geocode_fallback: bool = True
+    ) -> Optional[str]:
         """Resolves IANA timezone name (e.g. 'America/New_York') from coordinates."""
         if _TZ_FINDER is not None:
             try:
@@ -248,12 +251,16 @@ class GeoLocator:
             except Exception:
                 pass
 
-        closest = cls.reverse_geocode_offline(lat, lon)
-        if closest and closest.get("timezone"):
-            return closest["timezone"]
+        if _allow_geocode_fallback:
+            closest = cls.reverse_geocode_offline(lat, lon)
+            if closest and closest.get("timezone"):
+                return closest["timezone"]
 
         approx_offset = round(lon / 15.0)
-        sign = "+" if approx_offset >= 0 else "-"
+        if approx_offset == 0:
+            return "Etc/GMT"
+        # IANA Etc/GMT signs are POSIX-inverted: Etc/GMT-5 is UTC+5, Etc/GMT+5 is UTC-5
+        sign = "-" if approx_offset > 0 else "+"
         return f"Etc/GMT{sign}{abs(approx_offset)}"
 
     @classmethod
@@ -290,7 +297,7 @@ class GeoLocator:
                         "admin_region": sq_res.admin1,
                         "country": sq_res.country,
                         "country_code": sq_res.country_code,
-                        "timezone": sq_res.timezone or cls.get_timezone(lat, lon),
+                        "timezone": sq_res.timezone or cls.get_timezone(lat, lon, _allow_geocode_fallback=False),
                         "approx_distance_km": round(sq_res.distance_km, 2),
                         "approx_distance_miles": round(sq_res.distance_km * 0.621371, 2),
                         "is_approximate": sq_res.is_approximate,
@@ -313,7 +320,7 @@ class GeoLocator:
                 plon = best_place.get("lon")
                 if plat is not None and plon is not None:
                     kdtree_dist = cls.compute_haversine_distance(lat, lon, float(plat), float(plon))
-                    tz = best_place.get("timezone") or cls.get_timezone(lat, lon)
+                    tz = best_place.get("timezone") or cls.get_timezone(lat, lon, _allow_geocode_fallback=False)
                     is_approximate = kdtree_dist > max_distance_km
 
                     kdtree_candidate = {
@@ -436,6 +443,7 @@ class GeoLocator:
             math.sin(d_lat / 2.0) ** 2
             + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(d_lon / 2.0) ** 2
         )
+        a = min(1.0, max(0.0, a))
         c = 2.0 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
         return r * c
 
@@ -622,6 +630,20 @@ class GeoLocator:
         """Parses common EXIF, ISO, and filesystem datetime strings into UTC datetime objects."""
         if not date_str or not isinstance(date_str, str):
             return None
+        raw = date_str.strip()
+        if not raw:
+            return None
+
+        # Try ISO-8601 parsing first to preserve timezone offsets (+HH:MM, -HH:MM, Z)
+        try:
+            iso_candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
+            dt_iso = datetime.fromisoformat(iso_candidate)
+            if dt_iso.tzinfo is not None:
+                return dt_iso.astimezone(timezone.utc)
+            return dt_iso.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+
         formats = [
             "%Y:%m:%d %H:%M:%S",
             "%Y-%m-%d %H:%M:%S",
@@ -630,7 +652,7 @@ class GeoLocator:
             "%Y-%m-%d",
             "%Y:%m:%d",
         ]
-        clean_str = str(date_str).strip().split("+")[0].split(".")[0]
+        clean_str = raw.split("+")[0].split(".")[0].strip()
         for fmt in formats:
             try:
                 dt = datetime.strptime(clean_str, fmt)
@@ -1062,8 +1084,8 @@ class GeoLocator:
         if raw.get("status") == "fail":
             return None
 
-        lat = raw.get("lat") or raw.get("latitude")
-        lon = raw.get("lon") or raw.get("longitude")
+        lat = raw.get("lat") if raw.get("lat") is not None else raw.get("latitude")
+        lon = raw.get("lon") if raw.get("lon") is not None else raw.get("longitude")
         if lat is None or lon is None:
             return None
 
@@ -1179,29 +1201,72 @@ class GeoLocator:
 
     @classmethod
     def resolve_ip_online(cls, ip_address: str, timeout: int = 5) -> Optional[Dict[str, Any]]:
-        """Resolves IP address to geolocation intelligence via public API (subject to GR-4.1 network governance)."""
+        """Resolves IP address to geolocation intelligence via public HTTPS API (subject to GR-4.1 network governance)."""
         import ipaddress
+        import urllib.error
         import urllib.request
         clean_ip = str(ip_address).strip()
         try:
             ip_obj = ipaddress.ip_address(clean_ip)
-            if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+            mapped = getattr(ip_obj, "ipv4_mapped", None)
+            if mapped is not None:
+                ip_obj = mapped
+            if (
+                not ip_obj.is_global
+                or ip_obj.is_private
+                or ip_obj.is_loopback
+                or ip_obj.is_link_local
+                or ip_obj.is_multicast
+                or ip_obj.is_reserved
+                or ip_obj.is_unspecified
+            ):
                 return None
             clean_ip = str(ip_obj)
         except ValueError:
             return None
 
-        url = f"http://ip-api.com/json/{clean_ip}?fields=status,message,country,countryCode,region,regionName,city,zip,lat,lon,timezone,isp,org,as,query"
+        url = f"https://ipwho.is/{clean_ip}"
+
+        class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                raise urllib.error.HTTPError(
+                    req.full_url,
+                    code,
+                    f"HTTP redirect to '{newurl}' blocked by SSRF policy",
+                    headers,
+                    fp,
+                )
 
         try:
+            opener = urllib.request.build_opener(_NoRedirectHandler())
             req = urllib.request.Request(
                 url,
-                headers={"User-Agent": "matazero_forensic_geolocator/2.3"}
+                headers={"User-Agent": f"matazero_forensic_geolocator/{__version__}"}
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=timeout) as resp:
                 if resp.status == 200:
-                    payload = json.loads(resp.read().decode("utf-8"))
-                    return cls.parse_ip_geolocation(payload)
+                    payload = json.loads(resp.read(1024 * 1024).decode("utf-8"))
+                    if not isinstance(payload, dict) or payload.get("success") is False:
+                        return None
+                    conn = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
+                    tz_raw = payload.get("timezone")
+                    tz_id = tz_raw.get("id") if isinstance(tz_raw, dict) else tz_raw
+                    normalized = {
+                        "ip": payload.get("ip") or payload.get("query") or clean_ip,
+                        "country": payload.get("country"),
+                        "country_code": payload.get("country_code") or payload.get("countryCode"),
+                        "region": payload.get("region_code") or payload.get("region"),
+                        "region_name": payload.get("regionName") or payload.get("region"),
+                        "city": payload.get("city"),
+                        "postal_code": payload.get("postal") or payload.get("zip") or payload.get("postal_code"),
+                        "latitude": payload.get("latitude") if payload.get("latitude") is not None else payload.get("lat"),
+                        "longitude": payload.get("longitude") if payload.get("longitude") is not None else payload.get("lon"),
+                        "timezone": tz_id,
+                        "isp": conn.get("isp") or payload.get("isp"),
+                        "org": conn.get("org") or payload.get("org"),
+                        "asn": f"AS{conn['asn']}" if conn.get("asn") is not None else (payload.get("as") or payload.get("asn")),
+                    }
+                    return cls.parse_ip_geolocation(normalized)
         except Exception:
             pass
         return None

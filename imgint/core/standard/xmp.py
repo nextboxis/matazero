@@ -22,8 +22,34 @@ class XmpParser(BlockParser):
         diagnostics: List[Diagnostic] = []
 
         data = block.raw_bytes
+        if len(data) > 2 * 1024 * 1024:
+            diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message="XMP XML parsing diagnostic: XMP XML payload exceeds 2MB safety cap",
+                    source="xmp_parser",
+                    offset=block.offset,
+                )
+            )
+            return fields, findings, diagnostics
+
+        normalized_upper = data.replace(b"\x00", b"").upper()
+        if any(tok in normalized_upper for tok in (b"<!DOCTYPE", b"<!ENTITY", b"<!ELEMENT", b"<!ATTLIST")):
+            diagnostics.append(
+                Diagnostic(
+                    level="warning",
+                    message="XMP XML parsing diagnostic: XMP XML contains forbidden DTD or ENTITY declarations (XXE/Billion Laughs protection)",
+                    source="xmp_parser",
+                    offset=block.offset,
+                )
+            )
+            return fields, findings, diagnostics
+
         try:
-            xml_text = data.decode("utf-8", errors="replace")
+            if data.startswith((b"\xff\xfe", b"\xfe\xff")):
+                xml_text = data.decode("utf-16", errors="replace")
+            else:
+                xml_text = data.decode("utf-8", errors="replace")
         except Exception:
             xml_text = str(data)
 
@@ -39,13 +65,24 @@ class XmpParser(BlockParser):
         try:
             if len(clean_xml) > 2 * 1024 * 1024:
                 raise ValueError("XMP XML payload exceeds 2MB safety cap")
-            upper_head = clean_xml[:4096].upper()
-            if "<!DOCTYPE" in upper_head or "<!ENTITY" in upper_head:
+            upper_full = clean_xml.upper()
+            if any(tok in upper_full for tok in ("<!DOCTYPE", "<!ENTITY", "<!ELEMENT", "<!ATTLIST")):
                 raise ValueError("XMP XML contains forbidden DTD or ENTITY declarations (XXE/Billion Laughs protection)")
             parser = ET.XMLParser()
             root = ET.fromstring(clean_xml, parser=parser)
 
+            MAX_XMP_FIELDS = 2048
             for elem in root.iter():
+                if len(fields) >= MAX_XMP_FIELDS:
+                    diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=f"XMP element/attribute count exceeded safety cap ({MAX_XMP_FIELDS}); truncating",
+                            source="xmp_parser",
+                            offset=block.offset,
+                        )
+                    )
+                    break
                 tag = elem.tag
                 if "}" in tag:
                     tag_name = tag.split("}", 1)[1]
@@ -54,40 +91,38 @@ class XmpParser(BlockParser):
 
                 text = (elem.text or "").strip()
                 if text and tag_name not in ("RDF", "Description", "xmpmeta"):
-                    text_idx = xml_text.find(text)
-                    val_abs_offset = block.offset + text_idx if text_idx != -1 else block.offset
                     val_len = len(text.encode("utf-8", errors="replace"))
                     fields.append(
                         Field(
                             standard="XMP",
                             tag_id=tag,
                             name=f"xmp:{tag_name}",
-                            value=text,
-                            raw_value=text,
+                            value=text[:8192],
+                            raw_value=text[:8192],
                             value_type="STRING",
                             offset=block.offset,
-                            value_offset=val_abs_offset,
+                            value_offset=block.offset,
                             length=val_len,
                         )
                     )
 
                 for attr_key, attr_val in elem.attrib.items():
+                    if len(fields) >= MAX_XMP_FIELDS:
+                        break
                     attr_name = attr_key.split("}", 1)[1] if "}" in attr_key else attr_key
                     if attr_val and not attr_name.startswith("xmlns"):
-                        val_str = str(attr_val)
-                        val_idx = xml_text.find(val_str)
-                        val_abs_offset = block.offset + val_idx if val_idx != -1 else block.offset
+                        val_str = str(attr_val)[:8192]
                         val_len = len(val_str.encode("utf-8", errors="replace"))
                         fields.append(
                             Field(
                                 standard="XMP",
                                 tag_id=attr_key,
                                 name=f"xmp:{attr_name}",
-                                value=attr_val,
-                                raw_value=attr_val,
+                                value=val_str,
+                                raw_value=val_str,
                                 value_type="STRING",
                                 offset=block.offset,
-                                value_offset=val_abs_offset,
+                                value_offset=block.offset,
                                 length=val_len,
                             )
                         )
@@ -95,7 +130,7 @@ class XmpParser(BlockParser):
                             findings.append(
                                 Finding(
                                     name=f"xmp_{attr_name.lower()}",
-                                    value=attr_val,
+                                    value=val_str,
                                     tier=1,
                                     extractor="xmp_parser",
                                     confidence=Confidence.OBSERVED,
@@ -103,7 +138,7 @@ class XmpParser(BlockParser):
                                     provenance=Provenance(
                                         source_layer="standard",
                                         extractor="xmp_parser",
-                                        offset=val_abs_offset,
+                                        offset=block.offset,
                                         length=val_len,
                                         standard="XMP",
                                         tag_id=attr_key,

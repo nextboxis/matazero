@@ -23,9 +23,12 @@ class TrailingDataExtractor:
 
     @staticmethod
     def analyze(trailing_unit: StructuralUnit, full_data: bytes) -> TrailingDataInfo:
-        offset = trailing_unit.offset
-        length = trailing_unit.length
-        raw_slice = full_data[offset : offset + length]
+        offset = max(0, trailing_unit.offset)
+        length = max(0, trailing_unit.length)
+        if offset >= len(full_data):
+            raw_slice = trailing_unit.payload or b""
+        else:
+            raw_slice = full_data[offset : min(len(full_data), offset + length)]
 
         entropy = TrailingDataExtractor.compute_shannon_entropy(raw_slice)
         payload_type = TrailingDataExtractor.sniff_payload_type(raw_slice, entropy)
@@ -55,7 +58,7 @@ class TrailingDataExtractor:
     def sniff_payload_type(data: bytes, entropy: float) -> str:
         if len(data) >= 4 and data[:4] == b"PK\x03\x04":
             return "ZIP Archive / Polyglot"
-        if len(data) >= 7 and data[:7] == b"Rar!\x1a\x07\x00":
+        if len(data) >= 7 and (data[:7] == b"Rar!\x1a\x07\x00" or data[:8] == b"Rar!\x1a\x07\x01\x00"):
             return "RAR Archive"
         if len(data) >= 6 and data[:6] == b"7z\xbc\xaf\x27\x1c":
             return "7-Zip Archive"

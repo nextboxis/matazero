@@ -60,6 +60,8 @@ class DqtExtractor:
             precision = (info_byte >> 4) & 0x0F
             offset += 1
 
+            if precision not in (0, 1):
+                break
             element_size = 2 if precision == 1 else 1
             table_bytes_len = 64 * element_size
 

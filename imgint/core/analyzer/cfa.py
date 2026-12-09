@@ -16,7 +16,9 @@ class CfaDemosaicAnalyzer:
     @staticmethod
     def analyze(img_or_bytes: Image.Image | bytes | np.ndarray) -> Dict[str, Any]:
         if isinstance(img_or_bytes, bytes):
-            img = Image.open(io.BytesIO(img_or_bytes)).convert("RGB")
+            Image.MAX_IMAGE_PIXELS = 64_000_000
+            with Image.open(io.BytesIO(img_or_bytes)) as raw:
+                img = raw.convert("RGB")
         elif isinstance(img_or_bytes, np.ndarray):
             img = Image.fromarray(img_or_bytes.astype(np.uint8)).convert("RGB")
         else:

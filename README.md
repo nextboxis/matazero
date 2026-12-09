@@ -12,8 +12,8 @@
 # matazero
 ### Evidence-Grade Image Intelligence & Forensic Toolkit for OSINT
 
-[![Release](https://img.shields.io/badge/release-v2.3.0-blue.svg?style=flat-square)](https://github.com/nextboxis/matazero/releases)
-[![Tests](https://img.shields.io/badge/tests-64%20passed-success.svg?style=flat-square&logo=pytest)](tests/)
+[![Release](https://img.shields.io/badge/release-v2.4.0-blue.svg?style=flat-square)](https://github.com/nextboxis/matazero/releases)
+[![Tests](https://img.shields.io/badge/tests-83%20passed-success.svg?style=flat-square&logo=pytest)](tests/)
 [![Container](https://img.shields.io/badge/docker-ghcr.io-blueviolet.svg?style=flat-square&logo=docker)](https://github.com/users/nextboxis/packages?repo_name=matazero)
 [![Python Version](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-informational.svg?style=flat-square&logo=python)](https://python.org)
 [![Air-Gapped OPSEC](https://img.shields.io/badge/opsec-100%25%20offline-success.svg?style=flat-square)](docs/SECURITY.md)
@@ -44,6 +44,14 @@
 * **Attribution Even When Metadata is Stripped**: Social platforms (Twitter, Telegram, WhatsApp) aggressively strip EXIF tags. `matazero` inspects the underlying **JPEG compression matrix** — Quantization Tables (`DQT`), Huffman tables (`DHT`), chroma subsampling (`SOF`), and segment prefix orders — to mathematically attribute images to specific camera hardware ISPs, editing suites, or Generative AI pipelines.
 * **100% Offline & Private**: Zero telemetry. Zero remote cloud calls. Local offline solar chronolocation, local reverse geocoding, and local vision model interrogation (via Ollama).
 * **Forensic Chain of Custody**: Every finding carries verifiable provenance and confidence ratings. Case operations produce tamper-evident, append-only **SHA-256 hash-chained audit trails**.
+
+### 🌟 What's New in v2.4.0
+
+* 🛡️ **Deep Ethical Hacker Hardening & Parser Safety**:
+  * **Fail-Closed Governance & Custody**: Enforced mandatory `scope_hash` validation on external scope JSONs, rejected empty/truncated audit logs in `verify_audit_chain`, added constant-time hash comparisons, and added thread-safe atomic manifest writes in `EvidenceStore`.
+  * **Repository, Sandbox & Path Containment**: Blocked SHA-256 path traversal in `FilesystemEvidenceRepository`, converted `SandboxRunner` to an explicit environment allowlist (`PYTHONSAFEPATH=1`), enforced `allowed_output_dir` and symlink/junction checks in sandbox crop workers, and added symlink-safe atomic writes in `MetadataCleaner`.
+  * **Container, XML & Decompression Security**: Added PSD (`8BPS`) and SVG container support (with UTF-16/BOM sniffing, linear ReDoS-safe XMP extraction, and active XSS/XXE diagnostics), fixed exact-cap `zlib.decompressobj().flush(0)` crashes in PNG/ICC parsers, enforced post-read ZIP bomb ratio and Windows drive Zip-Slip guards in `OfficeContainerReader`, and added RIFF/WebP trailing data detection.
+  * **SSRF, XSS, CSV Formula & Crypto Hardening**: Blocked HTTP redirect SSRF in `OllamaClient` and `GeoLocator.resolve_ip_online` (plus CGNAT `100.64.0.0/10` filtering), escaped optical viewing cone popups in Leaflet maps, added Plaso CSV formula-injection protection, added Encrypt-then-MAC (HMAC-SHA256) to AES-CBC pixel mode, and prevented `NaN`/infinite-recursion edge cases across `GeoLocator`, `GeoExporter`, `ExifParser`, and `EncryptionDetector` (83 passed, 0 skipped).
 
 ### 🌟 What's New in v2.3.0
 

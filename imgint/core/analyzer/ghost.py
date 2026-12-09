@@ -31,12 +31,17 @@ class JpegGhostDetector:
             "grid_aligned": False,
         }
 
-        if qualities is None:
+        if not qualities:
             qualities = DEFAULT_GHOST_QUALITIES
+        qualities = [int(q) for q in qualities if 1 <= int(q) <= 95]
+        if not qualities:
+            return _empty_result
 
         try:
+            Image.MAX_IMAGE_PIXELS = 64_000_000
             if isinstance(img_or_bytes, bytes):
-                img = Image.open(io.BytesIO(img_or_bytes)).convert("RGB")
+                with Image.open(io.BytesIO(img_or_bytes)) as raw:
+                    img = raw.convert("RGB")
             elif isinstance(img_or_bytes, np.ndarray):
                 img = Image.fromarray(img_or_bytes.astype(np.uint8)).convert("RGB")
             else:
@@ -63,7 +68,8 @@ class JpegGhostDetector:
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=q)
             buf.seek(0)
-            recompressed = np.array(Image.open(buf), dtype=np.float32)
+            with Image.open(buf) as rec_img:
+                recompressed = np.array(rec_img, dtype=np.float32)
 
             diff = np.abs(orig_np - recompressed)
             pre_computed_errors[q] = diff

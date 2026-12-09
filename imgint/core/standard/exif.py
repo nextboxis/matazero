@@ -137,21 +137,33 @@ class ExifParser(BlockParser):
 
         visited_offsets = set()
         max_ifd_limit = 50
+        max_entries_per_ifd = 512
+        max_total_fields = 2048
 
         def parse_ifd(ifd_offset: int, ifd_name: str, depth: int = 0) -> None:
-            if depth > 10 or len(visited_offsets) >= max_ifd_limit:
+            if depth > 10 or len(visited_offsets) >= max_ifd_limit or len(fields) >= max_total_fields:
                 return
             if ifd_offset in visited_offsets or ifd_offset <= 0 or ifd_offset + 2 > size:
                 return
             visited_offsets.add(ifd_offset)
 
             entry_count = struct.unpack(f"{endian}H", data[ifd_offset : ifd_offset + 2])[0]
+            capped_count = min(entry_count, max_entries_per_ifd)
+            if entry_count > max_entries_per_ifd:
+                diagnostics.append(
+                    Diagnostic(
+                        level="warning",
+                        message=f"EXIF {ifd_name} entry count ({entry_count}) exceeds safety cap ({max_entries_per_ifd}); truncating to prevent memory amplification",
+                        source="exif_parser",
+                        offset=block.offset + ifd_offset,
+                    )
+                )
             curr = ifd_offset + 2
 
             TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
 
-            for _ in range(entry_count):
-                if curr + 12 > size:
+            for _ in range(capped_count):
+                if curr + 12 > size or len(fields) >= max_total_fields:
                     break
 
                 entry_rel_offset = curr
@@ -181,7 +193,7 @@ class ExifParser(BlockParser):
 
                 if tag_id == 0x927C:
                     maker_offset = val_or_offset
-                    maker_len = count
+                    maker_len = total_val_bytes
                     maker_abs_offset = block.offset + maker_offset if maker_offset < size else block.offset
                     fields.append(
                         Field(
@@ -275,7 +287,8 @@ class ExifParser(BlockParser):
             if curr + 4 <= size:
                 next_ifd = struct.unpack(f"{endian}I", data[curr : curr + 4])[0]
                 if next_ifd > 0 and next_ifd < size:
-                    parse_ifd(next_ifd, "IFD1", depth + 1)
+                    next_name = "IFD1" if ifd_name == "IFD0" else (f"IFD{int(ifd_name[3:]) + 1}" if ifd_name.startswith("IFD") and ifd_name[3:].isdigit() else f"{ifd_name}_Next")
+                    parse_ifd(next_ifd, next_name, depth + 1)
 
         parse_ifd(first_ifd_offset, "IFD0")
         return fields, findings, diagnostics
@@ -285,11 +298,13 @@ class ExifParser(BlockParser):
     ) -> Tuple[Any, str]:
         size = len(data)
         if field_type == 2:
+            MAX_ASCII_BYTES = 8192
             if count <= 4:
                 raw = struct.pack(f"{endian}I", val_or_offset)[:count]
             else:
-                if val_or_offset + count <= size:
-                    raw = data[val_or_offset : val_or_offset + count]
+                if val_or_offset < size:
+                    safe_len = min(count, MAX_ASCII_BYTES, size - val_or_offset)
+                    raw = data[val_or_offset : val_or_offset + safe_len]
                 else:
                     raw = b""
             s = raw.split(b"\x00")[0].decode("utf-8", errors="replace").strip()
@@ -298,9 +313,12 @@ class ExifParser(BlockParser):
         elif field_type == 3:
             if count == 1:
                 if endian == ">":
-                    s_val = (val_or_offset >> 16) if (val_or_offset >> 16) != 0 else (val_or_offset & 0xFFFF)
-                    return s_val, "SHORT"
+                    return (val_or_offset >> 16) & 0xFFFF, "SHORT"
                 return (val_or_offset & 0xFFFF), "SHORT"
+            elif count == 2:
+                # 2 SHORTs = 4 bytes -> stored inline in val_or_offset per TIFF/EXIF spec
+                raw4 = struct.pack(f"{endian}I", val_or_offset)
+                return list(struct.unpack(f"{endian}HH", raw4)), "SHORT[]"
             else:
                 vals = []
                 off = val_or_offset
@@ -341,7 +359,12 @@ class ExifParser(BlockParser):
                 return pairs, f"{typename}[]"
 
         elif field_type == 1:
-            return val_or_offset & 0xFF, "BYTE"
+            if count <= 4:
+                raw = list(struct.pack(f"{endian}I", val_or_offset)[:count])
+                return (raw[0] if count == 1 else raw), ("BYTE" if count == 1 else "BYTE[]")
+            if val_or_offset + count <= size:
+                return list(data[val_or_offset : val_or_offset + min(count, 128)]), "BYTE[]"
+            return None, "BYTE[]"
 
         elif field_type == 7:
             if count <= 4:
@@ -425,6 +448,7 @@ class ExifParser(BlockParser):
         if num_entries == 0 or num_entries > 256 or (ifd_offset + 2 + num_entries * 12) > size:
             return fields
 
+        TYPE_SIZES = {1: 1, 2: 1, 3: 2, 4: 4, 5: 8, 6: 1, 7: 1, 8: 2, 9: 4, 10: 8, 11: 4, 12: 8}
         curr = ifd_offset + 2
         for _ in range(num_entries):
             if curr + 12 > size:
@@ -432,6 +456,7 @@ class ExifParser(BlockParser):
             tag_id, f_type, count, val_or_offset = struct.unpack(f"{endian}HHI I", sub_data[curr : curr + 12])
             tag_name = tag_dict.get(tag_id, f"{prefix}Tag_0x{tag_id:04X}")
             val, val_type = self._extract_value(sub_data, endian, f_type, count, val_or_offset)
+            total_bytes = count * TYPE_SIZES.get(f_type, 1)
             if val is not None:
                 fields.append(
                     Field(
@@ -442,8 +467,8 @@ class ExifParser(BlockParser):
                         raw_value=val_or_offset,
                         value_type=val_type,
                         offset=block_abs_offset + base_offset + curr,
-                        value_offset=block_abs_offset + base_offset + (val_or_offset if count > 4 else curr + 8),
-                        length=count,
+                        value_offset=block_abs_offset + base_offset + (val_or_offset if total_bytes > 4 else curr + 8),
+                        length=total_bytes,
                     )
                 )
             curr += 12

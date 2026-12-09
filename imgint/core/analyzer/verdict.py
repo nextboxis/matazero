@@ -156,6 +156,7 @@ class AuthenticityEvaluator:
             sim = attr_f.value.get("similarity_score") or attr_f.value.get("Similarity Score", 0.0)
             is_ambiguous = attr_f.value.get("ambiguous", False)
 
+            model_low = str(model or "").lower()
             if is_ambiguous:
                 collision_categories = attr_f.value.get("collision_categories", [])
                 if "ai_generator" in collision_categories:
@@ -174,7 +175,7 @@ class AuthenticityEvaluator:
                     inconclusive.append(msg)
                     caveats.append("Multiple encoder sources match with similar confidence; definitive attribution requires additional signals.")
 
-            elif any(k in model for k in AI_GENERATOR_KEYWORDS) or category == "ai_generator":
+            elif any(k.lower() in model_low for k in AI_GENERATOR_KEYWORDS) or category == "ai_generator":
                 flags["ai_generation_detected"] = True
                 reasons.append(f"Quantization & structure match Generative AI pipeline ({model}).")
                 contradicting.append(f"Quantization profile matches Generative AI synthesis model ({model}).")
@@ -182,26 +183,26 @@ class AuthenticityEvaluator:
                 risk_level = "HIGH"
                 is_authentic = False
 
-            elif any(k in model for k in EDITING_SOFTWARE_KEYWORDS) or category == "editing_software":
+            elif any(k.lower() in model_low for k in EDITING_SOFTWARE_KEYWORDS) or category == "editing_software":
                 reasons.append(f"Quantization tables match post-processing editing suite ({model}).")
                 contradicting.append(f"Quantization tables match desktop image editing software ({model}).")
                 score = EDITING_SUITE_SCORE
                 risk_level = "MEDIUM"
                 is_authentic = False
 
-            elif any(k in model for k in CODEC_LIBRARY_KEYWORDS) or category == "codec_library":
+            elif any(k.lower() in model_low for k in CODEC_LIBRARY_KEYWORDS) or category == "codec_library":
                 reasons.append(f"Quantization tables match generic codec library ({model}).")
                 inconclusive.append(f"Quantization tables match generic codec library ({model}) common across native and altered files.")
                 score = SOCIAL_MEDIA_SCORE
                 caveats.append("Codec libraries (IJG, MozJPEG, GIMP) are used by many applications; attribution to a specific tool is not possible from DQT alone.")
 
-            elif any(k in model for k in CAMERA_HARDWARE_KEYWORDS) or category == "camera_hardware":
+            elif any(k.lower() in model_low for k in CAMERA_HARDWARE_KEYWORDS) or category == "camera_hardware":
                 flags["hardware_encoder_match"] = True
                 reasons.append(f"Quantization profile matches native camera hardware ISP ({model}).")
                 corroborating.append(f"Quantization profile matches native camera hardware ISP ({model}).")
                 score += HARDWARE_MATCH_BONUS
 
-            elif any(k in model for k in SOCIAL_MEDIA_KEYWORDS) or category == "social_media":
+            elif any(k.lower() in model_low for k in SOCIAL_MEDIA_KEYWORDS) or category == "social_media":
                 reasons.append(f"Quantization matches social media / messaging re-encoder ({model}).")
                 inconclusive.append(f"Quantization matches social media / messaging re-encoder ({model}); camera tables superseded by platform transcoding.")
                 score = SOCIAL_MEDIA_SCORE
@@ -243,6 +244,30 @@ class AuthenticityEvaluator:
         elif not flags["metadata_present"]:
             inconclusive.append("Embedded container metadata absent (standard consequence of privacy stripping or platform transcoding).")
 
+        copymove_f = next((f for f in record.findings if f.name == "copymove_cloning_analysis"), None)
+        if copymove_f and isinstance(copymove_f.value, dict) and copymove_f.value.get("copy_move_detected"):
+            flags["copymove_detected"] = True
+            reasons.append("Copy-move block cloning clusters detected inside pixel raster.")
+            contradicting.append("Copy-move block cloning clusters detected inside pixel raster.")
+            risk_level = "HIGH"
+            score = min(score, 0.35)
+
+        ghost_f = next((f for f in record.findings if f.name == "jpeg_ghost_splicing_analysis"), None)
+        if ghost_f and isinstance(ghost_f.value, dict) and ghost_f.value.get("spliced_ghost_detected"):
+            flags["splicing_suspected"] = True
+            reasons.append("JPEG ghost analysis indicates multi-quality compression variance (possible splice).")
+            contradicting.append("JPEG ghost analysis indicates localized multi-quality compression variance.")
+            risk_level = "HIGH"
+            score = min(score, 0.40)
+
+        tz_f = next((f for f in record.findings if f.name == "timezone_longitude_inconsistency"), None)
+        if tz_f:
+            flags["timeline_consistent"] = False
+            reasons.append("Claimed EXIF timezone offset disagrees with GPS coordinate IANA timezone.")
+            contradicting.append("EXIF timezone offset conflicts with GPS coordinate geographic timezone.")
+            risk_level = "MEDIUM" if risk_level != "HIGH" else "HIGH"
+            score -= TIMELINE_INVERSION_PENALTY
+
         score = max(0.0, min(1.0, score))
 
         if flags.get("is_encrypted"):
@@ -254,11 +279,15 @@ class AuthenticityEvaluator:
             is_authentic = False
             verdict_label = "TAMPERED_TRAILING_PAYLOAD"
             risk_level = "CRITICAL"
+        elif flags.get("copymove_detected") or flags.get("splicing_suspected"):
+            is_authentic = False
+            verdict_label = "MANIPULATION_SPLICING_SUSPECTED"
+            risk_level = "HIGH"
         elif flags["ai_generation_detected"]:
             is_authentic = False
             verdict_label = "AI_SYNTHETIC_GENERATION"
             risk_level = "HIGH"
-        elif flags["hardware_encoder_match"] and flags["timeline_consistent"] and flags["container_intact"] and flags["metadata_present"]:
+        elif flags["hardware_encoder_match"] and flags["timeline_consistent"] and flags["container_intact"] and flags["metadata_present"] and not contradicting:
             is_authentic = True
             verdict_label = "AUTHENTIC_CAMERA_CAPTURE"
             risk_level = "LOW"

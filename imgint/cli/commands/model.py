@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import click
 from rich.console import Console
 
@@ -20,7 +21,11 @@ def model_group() -> None:
 @click.option("-f", "--format", "out_fmt", type=click.Choice(["table", "json"]), default="table", help="Output format")
 def model_list(host: str, out_fmt: str) -> None:
     """Discover and list installed models in local Ollama instance."""
-    client = OllamaClient(host=host)
+    try:
+        client = OllamaClient(host=host)
+    except ValueError as e:
+        err_console.print(f"[bold red]Invalid --host:[/bold red] {e}")
+        sys.exit(1)
     is_online = client.is_available()
     models = client.list_models() if is_online else []
 

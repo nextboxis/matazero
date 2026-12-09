@@ -98,6 +98,8 @@ def expand_targets(
             matched = glob.glob(t, recursive=recursive)
             for m in sorted(matched):
                 mp = Path(m)
+                if mp.is_symlink():
+                    continue
                 if mp.is_file() and mp.suffix.lower() in IMAGE_EXTENSIONS:
                     rmp = mp.resolve()
                     if rmp not in seen:
@@ -106,17 +108,24 @@ def expand_targets(
             continue
 
         p = Path(t)
+        if p.is_symlink():
+            continue
         if p.is_file():
             rp = p.resolve()
             if rp not in seen:
                 seen.add(rp)
                 results.append(rp)
         elif p.is_dir():
+            base_dir = p.resolve()
             pattern = glob_pattern or "*"
             iterator = p.rglob(pattern) if recursive else p.glob(pattern)
             for f in sorted(iterator):
+                if f.is_symlink():
+                    continue
                 if f.is_file() and f.suffix.lower() in IMAGE_EXTENSIONS:
                     rf = f.resolve()
+                    if not rf.is_relative_to(base_dir):
+                        continue
                     if rf not in seen:
                         seen.add(rf)
                         results.append(rf)
@@ -152,9 +161,9 @@ def _apply_record_filter(rec, filter_expr: Optional[str]) -> bool:
     if expr in ("has_payload", "payload", "carve"):
         return any(f.name == "trailing_data_detected" for f in rec.findings)
     if expr in ("authentic=false", "modified", "tampered"):
-        return any(f.name == "authenticity_verdict" and f.value.get("is_authentic") is False for f in rec.findings)
+        return any(f.name == "authenticity_verdict" and isinstance(f.value, dict) and f.value.get("is_authentic") is False for f in rec.findings)
     if expr in ("authentic=true", "authentic"):
-        return any(f.name == "authenticity_verdict" and f.value.get("is_authentic") is True for f in rec.findings)
+        return any(f.name == "authenticity_verdict" and isinstance(f.value, dict) and f.value.get("is_authentic") is True for f in rec.findings)
     if expr.startswith("tier="):
         try:
             t_num = int(expr.split("=")[1])

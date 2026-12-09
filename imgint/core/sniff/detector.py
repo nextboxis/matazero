@@ -120,55 +120,73 @@ class FormatDetector:
             )
 
         if len(head) >= 4 and head[:4] == b"PK\x03\x04":
-            preview_bytes = reader.read_bytes(0, min(reader.size, 65536))
-            if b"ppt/" in preview_bytes or b"presentation" in preview_bytes:
-                return DetectedFormat(
-                    format_name="PPTX",
-                    mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                    is_supported=True,
-                    magic_bytes=head[:4],
-                    magic_hex=magic_hex,
-                    expected_extensions=[".pptx", ".ppsx", ".potx", ".pptm"],
-                )
-            elif b"word/" in preview_bytes or b"document" in preview_bytes:
-                return DetectedFormat(
-                    format_name="DOCX",
-                    mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                    is_supported=True,
-                    magic_bytes=head[:4],
-                    magic_hex=magic_hex,
-                    expected_extensions=[".docx", ".dotx", ".docm"],
-                )
-            elif b"xl/" in preview_bytes or b"workbook" in preview_bytes:
-                return DetectedFormat(
-                    format_name="XLSX",
-                    mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                    is_supported=True,
-                    magic_bytes=head[:4],
-                    magic_hex=magic_hex,
-                    expected_extensions=[".xlsx", ".xltx", ".xlsm"],
-                )
-            else:
-                return DetectedFormat(
-                    format_name="ZIP",
-                    mime_type="application/zip",
-                    is_supported=True,
-                    magic_bytes=head[:4],
-                    magic_hex=magic_hex,
-                    expected_extensions=[".zip", ".odp", ".odt", ".ods", ".apk", ".jar"],
-                )
+            import io
+            import zipfile
+            try:
+                preview_len = min(reader.size, reader.max_read_size)
+                with zipfile.ZipFile(io.BytesIO(reader.read_bytes(0, preview_len)), "r") as zf:
+                    names = set(zf.namelist())
+                    if "ppt/presentation.xml" in names or any(n.startswith("ppt/") for n in names):
+                        return DetectedFormat(
+                            format_name="PPTX",
+                            mime_type="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+                            is_supported=True,
+                            magic_bytes=head[:4],
+                            magic_hex=magic_hex,
+                            expected_extensions=[".pptx", ".ppsx", ".potx", ".pptm"],
+                        )
+                    if "word/document.xml" in names or any(n.startswith("word/") for n in names):
+                        return DetectedFormat(
+                            format_name="DOCX",
+                            mime_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                            is_supported=True,
+                            magic_bytes=head[:4],
+                            magic_hex=magic_hex,
+                            expected_extensions=[".docx", ".dotx", ".docm"],
+                        )
+                    if "xl/workbook.xml" in names or any(n.startswith("xl/") for n in names):
+                        return DetectedFormat(
+                            format_name="XLSX",
+                            mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            is_supported=True,
+                            magic_bytes=head[:4],
+                            magic_hex=magic_hex,
+                            expected_extensions=[".xlsx", ".xltx", ".xlsm"],
+                        )
+            except Exception:
+                pass
+            return DetectedFormat(
+                format_name="ZIP",
+                mime_type="application/zip",
+                is_supported=True,
+                magic_bytes=head[:4],
+                magic_hex=magic_hex,
+                expected_extensions=[".zip", ".odp", ".odt", ".ods", ".apk", ".jar"],
+            )
 
         try:
-            head_str = head.decode("utf-8", errors="ignore").strip().lower()
-            if head_str.startswith("<svg") or (head_str.startswith("<?xml") and "<svg" in head_str):
-                return DetectedFormat(
-                    format_name="SVG",
-                    mime_type="image/svg+xml",
-                    is_supported=True,
-                    magic_bytes=head[:min(len(head), 16)],
-                    magic_hex=magic_hex,
-                    expected_extensions=[".svg"],
-                )
+            import re as _re
+            svg_head = reader.read_bytes(0, min(4096, size))
+            if svg_head.startswith((b"\xff\xfe", b"\xfe\xff")):
+                head_str = svg_head.decode("utf-16", errors="ignore")
+            elif len(svg_head) >= 8 and (svg_head[:2] == b"<\x00" or b"\x00<\x00" in svg_head[:64]):
+                head_str = svg_head.decode("utf-16-le", errors="ignore")
+            elif len(svg_head) >= 8 and svg_head[:2] == b"\x00<":
+                head_str = svg_head.decode("utf-16-be", errors="ignore")
+            else:
+                head_str = svg_head.decode("utf-8", errors="ignore")
+            head_clean = head_str.lstrip("\ufeff\x00 \t\r\n").lower()
+            # Strip leading XML comments and DOCTYPE declarations for SVG sniffing
+            if head_clean.startswith(("<?xml", "<!--", "<!doctype", "<svg")):
+                if _re.search(r"<\s*(?:[a-z0-9_-]+:)?svg(?:\s|>|/)", head_clean):
+                    return DetectedFormat(
+                        format_name="SVG",
+                        mime_type="image/svg+xml",
+                        is_supported=True,
+                        magic_bytes=head[:min(len(head), 16)],
+                        magic_hex=magic_hex,
+                        expected_extensions=[".svg"],
+                    )
         except Exception:
             pass
 

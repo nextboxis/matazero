@@ -30,17 +30,29 @@ class EncryptionDetectionResult:
 class EncryptionDetector:
     """Detects whether an image is encrypted, scrambled, or contains high-entropy payloads."""
 
+    MAX_READ_BYTES = 256 * 1024 * 1024
+    MAX_IMAGE_PIXELS = 64_000_000
+
     @classmethod
     def analyze_file(cls, file_path: str | Path) -> EncryptionDetectionResult:
         p = Path(file_path)
         if not p.exists():
             raise FileNotFoundError(f"File not found: {p}")
 
-        raw_bytes = p.read_bytes()
+        file_size = p.stat().st_size
+        if file_size > cls.MAX_READ_BYTES:
+            raise ValueError(f"File size ({file_size:,} B) exceeds safety cap ({cls.MAX_READ_BYTES:,} B).")
+
+        with open(p, "rb") as f:
+            head_bytes = f.read(1024)
+            tail_bytes = b""
+            if file_size > 1024:
+                f.seek(max(0, file_size - 1024))
+                tail_bytes = f.read(1024)
         indicators: List[str] = []
 
         # Check for matazero forensic container
-        if raw_bytes.startswith(MATA_CONTAINER_MAGIC):
+        if head_bytes.startswith(MATA_CONTAINER_MAGIC):
             return EncryptionDetectionResult(
                 target_file=str(p),
                 is_encrypted=True,
@@ -53,14 +65,22 @@ class EncryptionDetector:
             )
 
         # Check for PNG deBG chunk or other custom markers
-        has_debg_chunk = b"deBG" in raw_bytes[:1000] or b"deBG" in raw_bytes[-1000:]
+        has_debg_chunk = b"deBG" in head_bytes or b"deBG" in tail_bytes
         if has_debg_chunk:
             indicators.append("Private 'deBG' metadata marker identified; consistent with web-based scrambled image.")
 
         try:
-            img = Image.open(p)
-            img_rgb = img.convert("RGB")
-            arr = np.array(img_rgb)
+            Image.MAX_IMAGE_PIXELS = cls.MAX_IMAGE_PIXELS
+            with Image.open(p) as raw_img:
+                if raw_img.width * raw_img.height > cls.MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"Image dimensions ({raw_img.width}x{raw_img.height}) exceed safety cap ({cls.MAX_IMAGE_PIXELS:,} pixels)."
+                    )
+                img_rgb = raw_img.convert("RGB")
+            try:
+                arr = np.array(img_rgb)
+            finally:
+                img_rgb.close()
         except Exception as e:
             return EncryptionDetectionResult(
                 target_file=str(p),
@@ -79,11 +99,10 @@ class EncryptionDetector:
         sample = arr[::step_h, ::step_w, :]
 
         # 1. Spatial Gradient Analysis
-        # Natural images: diff between adjacent horizontal pixels is small (~5-25)
-        # Encrypted / uniform random noise: mean absolute diff is ~85.33
-        horiz_diff = np.abs(sample.astype(np.int32)[:, 1:, :] - sample.astype(np.int32)[:, :-1, :]).mean()
-        vert_diff = np.abs(sample.astype(np.int32)[1:, :, :] - sample.astype(np.int32)[:-1, :, :]).mean()
-        gradient = float((horiz_diff + vert_diff) / 2.0)
+        s_i32 = sample.astype(np.int32)
+        h_mean = float(np.abs(s_i32[:, 1:, :] - s_i32[:, :-1, :]).mean()) if sample.shape[1] > 1 else 0.0
+        v_mean = float(np.abs(s_i32[1:, :, :] - s_i32[:-1, :, :]).mean()) if sample.shape[0] > 1 else 0.0
+        gradient = (h_mean + v_mean) / 2.0 if (sample.shape[1] > 1 and sample.shape[0] > 1) else max(h_mean, v_mean)
 
         # 2. Bitplane Shannon Entropy across channels
         bitplane_entropies: Dict[str, float] = {}
@@ -150,9 +169,10 @@ class EncryptionDetector:
         step_w = max(1, w // 512)
         sample = arr[::step_h, ::step_w, :]
 
-        horiz_diff = np.abs(sample.astype(np.int32)[:, 1:, :] - sample.astype(np.int32)[:, :-1, :]).mean()
-        vert_diff = np.abs(sample.astype(np.int32)[1:, :, :] - sample.astype(np.int32)[:-1, :, :]).mean()
-        gradient = float((horiz_diff + vert_diff) / 2.0)
+        s_i32 = sample.astype(np.int32)
+        h_mean = float(np.abs(s_i32[:, 1:, :] - s_i32[:, :-1, :]).mean()) if sample.shape[1] > 1 else 0.0
+        v_mean = float(np.abs(s_i32[1:, :, :] - s_i32[:-1, :, :]).mean()) if sample.shape[0] > 1 else 0.0
+        gradient = (h_mean + v_mean) / 2.0 if (sample.shape[1] > 1 and sample.shape[0] > 1) else max(h_mean, v_mean)
 
         bitplane_entropies: Dict[str, float] = {}
         for plane in [0, 1, 6, 7]:

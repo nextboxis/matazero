@@ -6,6 +6,7 @@ from typing import List, Optional, Dict, Any
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 
 from imgint.cli.commands._utils import resolve_scope, expand_targets
@@ -80,20 +81,20 @@ def locate(
                     if blk.kind == "EMBEDDED_IMAGE" and blk.raw_bytes:
                         try:
                             from imgint.core.standard.exif import ExifParser
-                            sub_r = BoundedReader(blk.raw_bytes)
-                            sub_d = FormatDetector.detect(sub_r)
-                            if sub_d.is_supported:
-                                sub_reg = create_default_container_registry()
-                                sub_cr = sub_reg.get_reader(sub_d.format_name)
-                                if sub_cr:
-                                    _, sub_blks, _ = sub_cr.read(sub_r)
-                                    for sb in sub_blks:
-                                        if sb.kind in ("EXIF", "TIFF_EXIF"):
-                                             _, sub_fnds, _ = ExifParser().parse(sb)
-                                             sub_gps = next((f for f in sub_fnds if f.name == "gps_coordinates_claimed"), None)
-                                             if sub_gps and sub_gps.value.get("latitude") is not None:
-                                                 gps_finding = sub_gps
-                                                 break
+                            with BoundedReader(blk.raw_bytes) as sub_r:
+                                sub_d = FormatDetector.detect(sub_r)
+                                if sub_d.is_supported:
+                                    sub_reg = create_default_container_registry()
+                                    sub_cr = sub_reg.get_reader(sub_d.format_name)
+                                    if sub_cr:
+                                        _, sub_blks, _ = sub_cr.read(sub_r)
+                                        for sb in sub_blks:
+                                            if sb.kind in ("EXIF", "TIFF_EXIF"):
+                                                _, sub_fnds, _ = ExifParser().parse(sb)
+                                                sub_gps = next((f for f in sub_fnds if f.name == "gps_coordinates_claimed"), None)
+                                                if sub_gps and sub_gps.value.get("latitude") is not None:
+                                                    gps_finding = sub_gps
+                                                    break
                         except Exception:
                             pass
                     if gps_finding:
@@ -176,7 +177,8 @@ def locate(
                         fl35_val = f_map.get("FocalLengthIn35mmFilm")
                         f_mm_v = gta._convert_rational_to_float(fl_val) if fl_val else None
                         f_35_v = gta._convert_rational_to_float(fl35_val) if fl35_val else None
-                        dir_ref = str(f_map.get("GPSImgDirectionRef") or "T")
+                        raw_dir_ref = str(f_map.get("GPSImgDirectionRef") or "T").strip().upper()
+                        dir_ref = raw_dir_ref if raw_dir_ref in {"T", "M"} else "T"
                         from imgint.core.geo.optical import OpticalRayCaster
                         cone = OpticalRayCaster.calculate_viewing_cone(
                             lat=lat,
@@ -207,7 +209,7 @@ def locate(
             geo_points.append(point_record)
 
         except Exception as e:
-            err_console.print(f"[red]Error locating {t_path}: {e}[/red]")
+            err_console.print(f"[red]Error locating {markup_escape(str(t_path))}: {markup_escape(str(e))}[/red]")
 
     if not geo_points:
         console.print(f"[yellow]No GPS coordinate metadata found in {len(resolved_targets)} inspected file(s).[/yellow]")
@@ -217,6 +219,15 @@ def locate(
     velocity_anomalies: List[Dict[str, Any]] = []
 
     if len(geo_points) > 1:
+        def _sort_key(pt: Dict[str, Any]):
+            ts = pt.get("timestamp")
+            if ts:
+                dt = GeoLocator.parse_datetime(str(ts))
+                if dt:
+                    return (0, dt.timestamp())
+            return (1, 0.0)
+
+        geo_points.sort(key=_sort_key)
         for i in range(len(geo_points) - 1):
             p1 = geo_points[i]
             p2 = geo_points[i + 1]
@@ -268,7 +279,7 @@ def locate(
     elif out_fmt == "kmz":
         dest_kmz = out_file or "matazero_dossier.kmz"
         GeoExporter.to_kmz(geo_points, output_kmz_path=dest_kmz)
-        console.print(f"[green][OK] Successfully exported 3D Google Earth KMZ dossier to [bold]{dest_kmz}[/bold][/green]")
+        console.print(f"[green][OK] Successfully exported 3D Google Earth KMZ dossier to [bold]{markup_escape(str(dest_kmz))}[/bold][/green]")
         return
     elif out_fmt == "gpx":
         rendered = GeoExporter.to_gpx(geo_points)
@@ -355,11 +366,11 @@ def locate(
             day_ph = pt.get("solar_chronolocation", {}).get("day_phase", "-") if pt.get("solar_chronolocation") else "-"
             row = [
                 str(idx),
-                pt["file_name"],
+                markup_escape(str(pt["file_name"])),
                 f"{pt['latitude']:.6f}, {pt['longitude']:.6f}",
-                pt.get("closest_city") or "-",
-                pt.get("timezone") or "-",
-                day_ph,
+                markup_escape(str(pt.get("closest_city") or "-")),
+                markup_escape(str(pt.get("timezone") or "-")),
+                markup_escape(str(day_ph)),
             ]
             if geofence_path:
                 gf_st = pt.get("geofence_status", "-")
@@ -372,10 +383,10 @@ def locate(
                     if ipc["is_suspicious"]:
                         row.append(f"[bold red]Δ {dist_k:,.0f}km (DISCREPANCY)[/bold red]")
                     else:
-                        row.append(f"[green]Δ {dist_k:.1f}km ({ipc['correlation_verdict']})[/green]")
+                        row.append(f"[green]Δ {dist_k:.1f}km ({markup_escape(str(ipc['correlation_verdict']))})[/green]")
                 else:
                     row.append("-")
-            row.append(pt.get("timestamp") or "-")
+            row.append(markup_escape(str(pt.get("timestamp") or "-")))
             pt_table.add_row(*row)
         console.print(pt_table)
 
@@ -390,10 +401,10 @@ def locate(
             for st in trajectory_steps:
                 spd_s = f"{st['speed_kmh']:.1f} km/h" if st.get("speed_kmh") is not None else "-"
                 tr_table.add_row(
-                    st["from_file"],
-                    st["to_file"],
+                    markup_escape(str(st["from_file"])),
+                    markup_escape(str(st["to_file"])),
                     f"{st['distance_km']:,.2f} km",
-                    f"{st['bearing_deg']}° {st['cardinal']}",
+                    f"{st['bearing_deg']}° {markup_escape(str(st['cardinal']))}",
                     spd_s,
                 )
             console.print(tr_table)
@@ -401,14 +412,14 @@ def locate(
         if velocity_anomalies:
             console.print("")
             for an in velocity_anomalies:
-                console.print(f"[bold red][!] TRAVEL ANOMALY ({an['pair']}): Velocity = {an['speed_kmh']:,} km/h ({an['distance_km']} km in {an['time_diff_sec']}s)[/bold red]")
-                console.print(f"    [yellow]{an['warning']}[/yellow]")
+                console.print(f"[bold red][!] TRAVEL ANOMALY ({markup_escape(str(an['pair']))}): Velocity = {an['speed_kmh']:,} km/h ({an['distance_km']} km in {an['time_diff_sec']}s)[/bold red]")
+                console.print(f"    [yellow]{markup_escape(str(an['warning']))}[/yellow]")
 
         rendered = ""
 
     if rendered:
         if out_file:
             Path(out_file).write_text(rendered, encoding="utf-8")
-            console.print(f"[green][OK] Geolocation intelligence written to {out_file}[/green]")
+            console.print(f"[green][OK] Geolocation intelligence written to {markup_escape(str(out_file))}[/green]")
         else:
             print(rendered)

@@ -4,6 +4,7 @@ import sys
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 
 from imgint import __version__
 from imgint.cli.commands._utils import ExitCode
@@ -37,7 +38,11 @@ class DefaultGroup(click.Group):
             args = [self.default_cmd_name] + list(args)
         return super().parse_args(ctx, args)
 
-@click.group(cls=DefaultGroup, default="analyze")
+@click.group(
+    cls=DefaultGroup,
+    default="analyze",
+    context_settings={"help_option_names": ["-h", "--help"]},
+)
 @click.version_option(version=__version__, prog_name="matazero")
 def cli() -> None:
     """matazero — Image Intelligence Toolkit for Ethical OSINT and Digital Forensics."""
@@ -99,7 +104,7 @@ def main():
         err_console.print("\n[yellow]Operation aborted by user.[/yellow]")
         sys.exit(130)
     except Exception as e:
-        err_console.print(f"[red]Fatal Error:[/red] {e}")
+        err_console.print(f"[red]Fatal Error:[/red] {markup_escape(str(e))}")
         sys.exit(ExitCode.ERROR_INTERNAL)
 
 if __name__ == "__main__":

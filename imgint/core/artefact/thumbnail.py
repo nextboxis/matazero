@@ -64,12 +64,19 @@ class ThumbnailExtractor:
             )
             curr += 12
 
-            if tag_id == 0x0201:
-                thumb_offset = val_or_offset
-            elif tag_id == 0x0202:
-                thumb_len = val_or_offset
+            if field_type == 3 and count == 1 and endian == ">":
+                resolved_val = (val_or_offset >> 16) & 0xFFFF
+            elif field_type == 3 and count == 1:
+                resolved_val = val_or_offset & 0xFFFF
+            else:
+                resolved_val = val_or_offset
 
-        if thumb_offset is not None and thumb_len is not None:
+            if tag_id == 0x0201:
+                thumb_offset = resolved_val
+            elif tag_id == 0x0202:
+                thumb_len = resolved_val
+
+        if thumb_offset is not None and thumb_len is not None and thumb_len > 0:
             if thumb_offset + thumb_len <= size:
                 thumb_bytes = data[thumb_offset : thumb_offset + thumb_len]
                 return ExtractedThumbnail(

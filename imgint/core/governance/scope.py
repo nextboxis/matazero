@@ -36,6 +36,15 @@ class AuthorizationScope:
     is_self_audit: bool = False
 
     def __post_init__(self) -> None:
+        for attr_name in ("permitted_operations", "disabled_analyzers"):
+            raw_val = getattr(self, attr_name)
+            if not isinstance(raw_val, list) or not all(isinstance(item, str) for item in raw_val):
+                raise ScopeValidationError(f"Invalid scope: '{attr_name}' must be a list of strings.")
+        if not isinstance(self.data_subject_categories, list) or not all(isinstance(item, str) for item in self.data_subject_categories):
+            raise ScopeValidationError("Invalid scope: 'data_subject_categories' must be a list of strings.")
+        self.data_subject_categories = list(self.data_subject_categories)
+        self.permitted_operations = list(self.permitted_operations)
+        self.disabled_analyzers = list(self.disabled_analyzers)
         enforce_refusals(set(self.permitted_operations))
 
     @property
@@ -110,6 +119,8 @@ class AuthorizationScope:
     @classmethod
     def load_from_file(cls, path: str | Path, secret_key: Optional[str] = None) -> AuthorizationScope:
         p = Path(path)
+        if p.is_symlink():
+            raise ScopeValidationError(f"Scope file cannot be a symlink: {p}")
         if not p.exists():
             raise ScopeValidationError(f"Scope file not found at: {p}")
         try:
@@ -117,6 +128,9 @@ class AuthorizationScope:
                 data = json.load(f)
         except Exception as e:
             raise ScopeValidationError(f"Failed to read scope JSON: {e}")
+
+        if not isinstance(data, dict):
+            raise ScopeValidationError("Invalid scope: top-level JSON must be an object.")
 
         required = [
             "case_id", "purpose", "legal_basis", "authorising_party",
@@ -126,6 +140,11 @@ class AuthorizationScope:
         missing = [k for k in required if k not in data]
         if missing:
             raise ScopeValidationError(f"Invalid scope: missing required fields {missing}")
+
+        for list_field in ("permitted_operations", "disabled_analyzers", "data_subject_categories"):
+            val = data.get(list_field, [])
+            if not isinstance(val, list) or not all(isinstance(item, str) for item in val):
+                raise ScopeValidationError(f"Invalid scope: '{list_field}' must be a list of strings.")
 
         if data.get("is_self_audit", False):
             raise ScopeValidationError(
@@ -149,23 +168,26 @@ class AuthorizationScope:
         )
 
         expected_hash = scope.compute_canonical_hash()
-        if scope.scope_hash and not hmac.compare_digest(str(scope.scope_hash), expected_hash):
-            raise ScopeValidationError("Scope integrity check failed: scope_hash does not match content.")
+        if not scope.scope_hash or not hmac.compare_digest(str(scope.scope_hash), expected_hash):
+            raise ScopeValidationError("Scope integrity check failed: missing or mismatched scope_hash.")
 
         effective_secret = secret_key or os.environ.get("IMGINT_SCOPE_SECRET")
         if effective_secret:
             expected_sig = scope.compute_canonical_hash(secret_key=effective_secret)
             if not scope.signature or not hmac.compare_digest(str(scope.signature), expected_sig):
                 raise ScopeValidationError("Scope signature verification failed: invalid signature.")
+        elif scope.signature:
+            raise ScopeValidationError(
+                "Signed scope requires secret_key or IMGINT_SCOPE_SECRET to verify signature"
+            )
+        elif os.environ.get("IMGINT_SCOPE_REQUIRE_HMAC", "").lower() in ("1", "true", "yes"):
+            raise ScopeValidationError("Scope signature required (IMGINT_SCOPE_REQUIRE_HMAC) but no secret key is configured.")
 
         if scope.is_expired:
             raise ScopeValidationError(
                 f"Authorization scope expired on {scope.expiry_date}. "
                 "Per GR-1.3, operation is refused with no override."
             )
-
-        if not scope.scope_hash:
-            scope.scope_hash = expected_hash
 
         return scope
 

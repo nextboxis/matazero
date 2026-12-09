@@ -10,6 +10,7 @@ from imgint.core.container.bmff import BmffContainerReader
 from imgint.core.container.gif import GifContainerReader
 from imgint.core.container.bmp import BmpContainerReader
 from imgint.core.container.office import OfficeContainerReader
+from imgint.core.container.psd_svg import PsdContainerReader, SvgContainerReader
 
 
 def create_default_container_registry() -> ContainerRegistry:
@@ -22,6 +23,8 @@ def create_default_container_registry() -> ContainerRegistry:
     reg.register(GifContainerReader())
     reg.register(BmpContainerReader())
     reg.register(OfficeContainerReader())
+    reg.register(PsdContainerReader())
+    reg.register(SvgContainerReader())
     return reg
 
 
@@ -36,5 +39,7 @@ __all__ = [
     "GifContainerReader",
     "BmpContainerReader",
     "OfficeContainerReader",
+    "PsdContainerReader",
+    "SvgContainerReader",
     "create_default_container_registry",
 ]

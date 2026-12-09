@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 import json
+import re
 from dataclasses import dataclass, field, asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+
+_VALID_SKILL_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 @dataclass
@@ -19,6 +22,14 @@ class SkillManifest:
     author: Optional[str] = None
     license: Optional[str] = None
     requires_network: bool = False
+
+    def __post_init__(self) -> None:
+        if not self.id or not _VALID_SKILL_ID_RE.match(str(self.id)):
+            raise ValueError(
+                f"Invalid skill manifest id {self.id!r}: must match ^[A-Za-z0-9_-]{{1,64}}$"
+            )
+        if not (1 <= int(self.target_tier) <= 7):
+            raise ValueError(f"Invalid skill target_tier {self.target_tier}: must be between 1 and 7")
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)

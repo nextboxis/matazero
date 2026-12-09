@@ -57,6 +57,10 @@ class DhtExtractor:
                     is_standard = True
                 elif destination_id == 1 and counts == STD_CHROMINANCE_DC_COUNTS:
                     is_standard = True
+            elif table_class == 1:
+                # Standard Annex K AC Huffman tables have 162 symbols total
+                if symbol_count == 162:
+                    is_standard = True
 
             thash = hashlib.sha256(bytes(counts + symbols)).hexdigest()[:16]
             class_name = f"{'DC' if table_class == 0 else 'AC'}_{'Luminance' if destination_id == 0 else 'Chrominance'}"

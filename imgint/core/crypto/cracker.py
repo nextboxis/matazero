@@ -43,7 +43,10 @@ class DictionaryCracker:
         h, w, c = patch.shape
         if candidate.startswith("seed:"):
             seed_val = candidate[5:]
-            seed = int(seed_val, 16) if seed_val.lower().startswith("0x") else int(seed_val)
+            try:
+                seed = int(seed_val, 16) if seed_val.lower().startswith("0x") else int(seed_val)
+            except ValueError:
+                return 999.0
         else:
             seed = cyrb128(candidate)[0]
 
@@ -51,12 +54,15 @@ class DictionaryCracker:
         ks = Mulberry32Cipher.generate_keystream(seed, num_bytes).reshape((h, w, c))
 
         dec = patch ^ ks
+        dec_i32 = dec.astype(np.int32)
 
-        horiz = np.abs(dec.astype(np.int32)[:, 1:, :] - dec.astype(np.int32)[:, :-1, :]).mean()
-        if h > 1:
-            vert = np.abs(dec.astype(np.int32)[1:, :, :] - dec.astype(np.int32)[:-1, :, :]).mean()
+        horiz = float(np.abs(dec_i32[:, 1:, :] - dec_i32[:, :-1, :]).mean()) if w > 1 else 0.0
+        if h > 1 and w > 1:
+            vert = float(np.abs(dec_i32[1:, :, :] - dec_i32[:-1, :, :]).mean())
             return float((horiz + vert) / 2.0)
-        return float(horiz)
+        if h > 1:
+            return float(np.abs(dec_i32[1:, :, :] - dec_i32[:-1, :, :]).mean())
+        return horiz
 
 
     @classmethod
@@ -72,13 +78,22 @@ class DictionaryCracker:
         Returns (recovered_password, gradient_score) if found, or None.
         """
         p = Path(image_path)
-        img = Image.open(p).convert("RGB")
-        arr = np.array(img)
+        Image.MAX_IMAGE_PIXELS = 64_000_000
+        with Image.open(p) as raw_img:
+            if raw_img.width * raw_img.height > 64_000_000:
+                raise ValueError(
+                    f"Image dimensions ({raw_img.width}x{raw_img.height}) exceed safety cap (64,000,000 pixels)."
+                )
+            img = raw_img.convert("RGB")
+        try:
+            arr = np.array(img)
+        finally:
+            img.close()
 
         # Extract contiguous rows across the full width to preserve keystream alignment
         h, w = arr.shape[:2]
         # Target ~10,000 - 30,000 bytes for fast yet highly accurate evaluation
-        target_rows = max(2, min(h, 30_000 // (w * 3)))
+        target_rows = max(2, min(h, 30_000 // max(1, w * 3)))
         patch = arr[:target_rows, :, :3]
 
         candidates = cls._generate_candidate_stream(p, wordlist_path, extra_candidates)
@@ -90,7 +105,8 @@ class DictionaryCracker:
                 break
             score = cls.evaluate_candidate(patch, cand)
             if score < 35.0:  # Strong natural spatial continuity found!
-                logger.info("Key successfully recovered: '%s' (score=%.2f) after %d trials", cand, score, tested)
+                masked_cand = "*" * len(cand)
+                logger.info("Key successfully recovered: '%s' (score=%.2f) after %d trials", masked_cand, score, tested)
                 return cand, score
 
         return None
@@ -115,11 +131,19 @@ class DictionaryCracker:
             file_stem,
         ]
 
-        # Check for deBG or other text chunks in the file
+        # Check for deBG or other text chunks in the bounded file header/tail
         try:
-            raw = target_path.read_bytes()
+            file_size = target_path.stat().st_size
+            if file_size <= 32 * 1024 * 1024:
+                raw = target_path.read_bytes()
+            else:
+                with open(target_path, "rb") as f:
+                    head = f.read(65536)
+                    f.seek(max(0, file_size - 65536))
+                    tail = f.read(65536)
+                    raw = head + tail
             import re
-            for m in re.finditer(b"deBG(.{4})(.{16})", raw):
+            for m in re.finditer(b"deBG(.{4})(.{16})", raw, re.DOTALL):
                 val = m.group(2).decode("latin1", errors="ignore")
                 context_candidates.extend([val, val.lower(), val.upper()])
         except Exception:

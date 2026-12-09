@@ -9,7 +9,7 @@ from __future__ import annotations
 import io
 import xml.etree.ElementTree as ET
 import zipfile
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Dict, List, Optional, Tuple
 from imgint.core.container.base import ContainerReader
 from imgint.core.model.record import StructuralUnit, MetadataBlock, Diagnostic
@@ -26,12 +26,14 @@ class OfficeContainerReader(ContainerReader):
 
     @staticmethod
     def _validate_safe_xml(raw_xml: bytes) -> None:
-        head_upper = raw_xml[:4096].decode("utf-8", errors="ignore").upper()
-        if "<!DOCTYPE" in head_upper or "<!ENTITY" in head_upper:
+        if len(raw_xml) > 2 * 1024 * 1024:
+            raise ValueError("Office XML payload exceeds 2MB safety cap")
+        normalized_upper = raw_xml.replace(b"\x00", b"").upper()
+        if any(tok in normalized_upper for tok in (b"<!DOCTYPE", b"<!ENTITY", b"<!ELEMENT", b"<!ATTLIST")):
             raise ValueError("Unsafe XML DTD/Entity declaration rejected (XXE/Billion Laughs protection)")
 
     def handles(self, format_name: str) -> bool:
-        return format_name in ("PPTX", "DOCX", "XLSX", "OFFICE_XML")
+        return format_name in ("PPTX", "DOCX", "XLSX", "OFFICE_XML", "ZIP")
 
     def read(
         self, reader: BoundedReader
@@ -40,10 +42,17 @@ class OfficeContainerReader(ContainerReader):
         blocks: List[MetadataBlock] = []
         diagnostics: List[Diagnostic] = []
 
-        raw_data = reader.read_bytes(0, min(reader.size, reader.max_read_size))
+        zip_source: Any
+        if reader.path is not None and reader.path.is_file():
+            zip_source = reader.path
+            container_size = reader.size
+        else:
+            raw_data = reader.read_bytes(0, min(reader.size, reader.max_read_size))
+            zip_source = io.BytesIO(raw_data)
+            container_size = len(raw_data)
 
         try:
-            with zipfile.ZipFile(io.BytesIO(raw_data), "r") as zf:
+            with zipfile.ZipFile(zip_source, "r") as zf:
                 infolist = zf.infolist()
 
                 media_files = []
@@ -54,8 +63,24 @@ class OfficeContainerReader(ContainerReader):
                 def _safe_zip_read(info: zipfile.ZipInfo, max_bytes: int) -> bytes:
                     nonlocal total_uncompressed
                     reader.check_unit_budget()
-                    if ".." in Path(info.filename).parts or info.filename.startswith(("/", "\\")):
+                    if "\x00" in info.filename:
+                        raise SourceBoundsError(f"NUL byte detected in ZIP entry name: {info.filename!r}")
+                    norm_name = info.filename.replace("\\", "/")
+                    p_info = Path(info.filename)
+                    win_info = PureWindowsPath(info.filename)
+                    posix_parts = [part for part in norm_name.split("/") if part]
+                    if (
+                        ".." in posix_parts
+                        or p_info.is_absolute()
+                        or bool(p_info.drive)
+                        or bool(win_info.drive)
+                        or ":" in info.filename
+                        or info.filename.startswith(("/", "\\"))
+                    ):
                         raise SourceBoundsError(f"Zip Slip path traversal detected in entry: {info.filename}")
+                    unix_mode = (info.external_attr >> 16) & 0o170000
+                    if unix_mode == 0o120000:
+                        raise SourceBoundsError(f"Symlink entry rejected in ZIP archive: {info.filename}")
                     if info.file_size > max_bytes:
                         raise SourceBoundsError(
                             f"ZIP entry '{info.filename}' uncompressed size ({info.file_size:,} B) exceeds safety limit ({max_bytes:,} B)."
@@ -66,31 +91,53 @@ class OfficeContainerReader(ContainerReader):
                             raise SourceBoundsError(
                                 f"Potential ZIP decompression bomb in '{info.filename}' (compression ratio {ratio:.1f}x > {self.MAX_COMPRESSION_RATIO}x)."
                             )
-                    if total_uncompressed + info.file_size > self.MAX_TOTAL_UNCOMPRESSED_BYTES:
+                    remaining_budget = self.MAX_TOTAL_UNCOMPRESSED_BYTES - total_uncompressed
+                    if remaining_budget <= 0 or total_uncompressed + info.file_size > self.MAX_TOTAL_UNCOMPRESSED_BYTES:
                         raise SourceBoundsError(
                             f"Cumulative uncompressed Office package size exceeds safety cap ({self.MAX_TOTAL_UNCOMPRESSED_BYTES:,} B)."
                         )
+                    read_cap = min(max_bytes, remaining_budget)
                     with zf.open(info, "r") as zf_entry:
-                        data = zf_entry.read(max_bytes + 1)
-                    if len(data) > max_bytes:
-                        raise SourceBoundsError(f"ZIP entry '{info.filename}' exceeded {max_bytes:,} B during stream read.")
+                        data = zf_entry.read(read_cap + 1)
+                    if len(data) > read_cap:
+                        raise SourceBoundsError(
+                            f"ZIP entry '{info.filename}' exceeded safety cap ({read_cap:,} B) during stream read."
+                        )
+                    if len(data) > 65536:
+                        actual_ratio = len(data) / max(1, info.compress_size)
+                        if actual_ratio > self.MAX_COMPRESSION_RATIO:
+                            raise SourceBoundsError(
+                                f"Potential ZIP decompression bomb in '{info.filename}' (actual ratio {actual_ratio:.1f}x > {self.MAX_COMPRESSION_RATIO}x)."
+                            )
                     total_uncompressed += len(data)
                     return data
 
+                _EMBEDDED_IMG_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff"}
                 for info in infolist:
                     fname = info.filename
-                    if fname.startswith(("ppt/media/", "word/media/", "xl/media/")):
+                    if info.is_dir():
+                        continue
+                    ext_low = Path(fname).suffix.lower()
+                    is_office_media = fname.startswith(("ppt/media/", "word/media/", "xl/media/", "Pictures/")) and len(media_files) < 64
+                    is_zip_image = ext_low in _EMBEDDED_IMG_EXTS and len(media_files) < 64
+                    if is_office_media or is_zip_image:
+                        try:
+                            img_bytes = _safe_zip_read(info, self.MAX_ZIP_ENTRY_BYTES)
+                        except SourceBoundsError as se:
+                            diagnostics.append(
+                                Diagnostic(level="warning", message=str(se), source="office_reader", offset=info.header_offset)
+                            )
+                            continue
                         media_files.append(info)
-                        img_bytes = _safe_zip_read(info, self.MAX_ZIP_ENTRY_BYTES)
                         safe_media_name = Path(fname).name
                         units.append(
                             StructuralUnit(
                                 name=f"EMBEDDED_IMAGE:{safe_media_name}",
                                 offset=info.header_offset,
-                                length=info.file_size,
+                                length=len(img_bytes),
                                 data_offset=info.header_offset,
                                 data_length=info.compress_size,
-                                description=f"Embedded presentation image ({safe_media_name}, {info.file_size:,} bytes)",
+                                description=f"Embedded presentation image ({safe_media_name}, {len(img_bytes):,} bytes)",
                                 payload=img_bytes[:4096],
                             )
                         )
@@ -98,7 +145,7 @@ class OfficeContainerReader(ContainerReader):
                             MetadataBlock(
                                 kind="EMBEDDED_IMAGE",
                                 offset=info.header_offset,
-                                length=info.file_size,
+                                length=len(img_bytes),
                                 raw_bytes=img_bytes,
                                 source_unit=safe_media_name,
                             )
@@ -108,16 +155,17 @@ class OfficeContainerReader(ContainerReader):
                     elif fname.startswith("ppt/slides/"):
                         slides_files.append(info)
 
-                units.append(
-                    StructuralUnit(
-                        name="OFFICE_MEDIA_COLLECTION",
-                        offset=0,
-                        length=len(raw_data),
-                        data_offset=0,
-                        data_length=sum(m.file_size for m in media_files),
-                        description=f"Collection of {len(media_files)} embedded image/media assets inside presentation",
+                if media_files:
+                    units.append(
+                        StructuralUnit(
+                            name="OFFICE_MEDIA_COLLECTION",
+                            offset=0,
+                            length=container_size,
+                            data_offset=0,
+                            data_length=sum(m.file_size for m in media_files),
+                            description=f"Collection of {len(media_files)} embedded image/media assets inside presentation",
+                        )
                     )
-                )
 
                 if "docProps/core.xml" in zf.namelist():
                     core_bytes = _safe_zip_read(zf.getinfo("docProps/core.xml"), self.MAX_XML_ENTRY_BYTES)
@@ -163,8 +211,10 @@ class OfficeContainerReader(ContainerReader):
                                         source_unit=Path(n_info.filename).name,
                                     )
                                 )
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        diagnostics.append(
+                            Diagnostic(level="warning", message=f"Office speaker notes parse error in {n_info.filename}: {e}", source="office_reader", offset=n_info.header_offset)
+                        )
 
         except Exception as e:
             diagnostics.append(

@@ -5,7 +5,7 @@ import json
 import html
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from datetime import datetime
+from datetime import datetime, timezone
 
 from imgint.core.model.record import AnalysisRecord
 
@@ -33,7 +33,8 @@ class CaseDossierGenerator:
         for rec in records:
             verdict_dict = rec.authenticity_verdict or {}
             rating = str(verdict_dict.get("verdict_label") or verdict_dict.get("rating") or "UNVERIFIED_METADATA_STRIPPED").upper()
-            conf = verdict_dict.get("confidence_score", verdict_dict.get("confidence", 0.5))
+            raw_conf = verdict_dict.get("confidence_score", verdict_dict.get("confidence", 0.5))
+            conf = float(raw_conf) if raw_conf is not None else 0.5
 
             if "AUTHENTIC" in rating:
                 authentic_count += 1
@@ -79,17 +80,18 @@ class CaseDossierGenerator:
                     except Exception:
                         pass
 
-            f_name = html.escape(Path(rec.file_path).name if rec.file_path else "evidence")
+            raw_name = Path(rec.file_path).name if rec.file_path else "evidence"
+            f_name = html.escape(raw_name)
             safe_badge_text = html.escape(badge_text)
 
             if lat_val is not None and lon_val is not None:
                 gps_points.append({
-                    "file_name": f_name,
+                    "file_name": raw_name,
                     "lat": lat_val,
                     "lng": lon_val,
-                    "camera": camera_str,
-                    "timestamp": timestamp_str,
-                    "verdict": safe_badge_text,
+                    "camera": f"{make_f.value if make_f else ''} {model_f.value if model_f else ''}".strip() or "Unknown Camera",
+                    "timestamp": str(time_f.value) if time_f else "No timestamp",
+                    "verdict": badge_text,
                 })
 
             finding_names = [html.escape(f.name) for f in rec.findings[:6]]
@@ -110,7 +112,7 @@ class CaseDossierGenerator:
                 "finding_tags": finding_names,
             })
 
-        generated_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
         gps_json = json.dumps(gps_points).replace('</', r'<\/')
         rows_json = json.dumps(table_rows_data)
         safe_case_title = html.escape(case_title)
@@ -263,6 +265,10 @@ footer {{ text-align: center; color: var(--text-secondary); font-size: 12px; mar
 
 <script>
 const gpsData = {gps_json};
+function escHtml(v) {{
+  if (v === undefined || v === null) return '';
+  return String(v).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+}}
 
 function renderAirGappedMap() {{
   const canvas = document.getElementById('geoCanvas');
@@ -367,7 +373,7 @@ function renderAirGappedMap() {{
       tooltip.style.display = 'block';
       tooltip.style.left = `${{hit.pos.x + 16}}px`;
       tooltip.style.top = `${{hit.pos.y - 10}}px`;
-      tooltip.innerHTML = `<b>${{hit.p.file_name}}</b><br>Coordinates: ${{hit.p.lat.toFixed(5)}}, ${{hit.p.lng.toFixed(5)}}<br>Camera: ${{hit.p.camera}}<br>Timestamp: ${{hit.p.timestamp}}<br>Verdict: ${{hit.p.verdict}}`;
+      tooltip.innerHTML = `<b>${{escHtml(hit.p.file_name)}}</b><br>Coordinates: ${{hit.p.lat.toFixed(5)}}, ${{hit.p.lng.toFixed(5)}}<br>Camera: ${{escHtml(hit.p.camera)}}<br>Timestamp: ${{escHtml(hit.p.timestamp)}}<br>Verdict: ${{escHtml(hit.p.verdict)}}`;
     }} else {{
       tooltip.style.display = 'none';
     }}

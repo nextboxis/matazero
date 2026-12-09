@@ -4,6 +4,7 @@ from typing import Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 
 from imgint.core.geo.locator import GeoLocator
@@ -49,12 +50,12 @@ def geo_stats() -> None:
 @click.option("-l", "--limit", "record_limit", default=None, type=int, help="Maximum number of records to ingest")
 def geo_ingest(ndjson_file: str, target_path: Optional[str], record_limit: Optional[int]) -> None:
     """Ingest OpenStreetMap or Overture Maps NDJSON files into the offline database."""
-    default_target = target_path or str(Path(__file__).parent.parent / "core" / "data" / "geonames_offline.json")
-    with console.status(f"[cyan]Ingesting places from {ndjson_file}...[/cyan]"):
+    default_target = target_path or str(Path(__file__).resolve().parents[2] / "core" / "data" / "geonames_offline.json")
+    with console.status(f"[cyan]Ingesting places from {markup_escape(str(ndjson_file))}...[/cyan]"):
         added, total = NDJSONGeoIngester.ingest_and_merge(
             ndjson_path=ndjson_file,
             target_json_path=default_target,
             max_records=record_limit
         )
 
-    console.print(f"[green][OK] Successfully ingested {added:,} new places into {default_target} (Total: {total:,} places)[/green]")
+    console.print(f"[green][OK] Successfully ingested {added:,} new places into {markup_escape(str(default_target))} (Total: {total:,} places)[/green]")

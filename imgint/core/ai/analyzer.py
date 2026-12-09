@@ -54,7 +54,8 @@ class OllamaVisionAnalyzer:
             )
             return findings, diagnostics
 
-        raw_bytes = ctx.reader.get_all_bytes()
+        read_len = min(ctx.reader.size, ctx.reader.max_read_size)
+        raw_bytes = ctx.reader.read_bytes(0, read_len)
         res = client.generate(
             model=selected_model,
             prompt=FORENSIC_EXAMINATION_PROMPT,
@@ -85,13 +86,16 @@ class OllamaVisionAnalyzer:
         try:
             parsed_data = json.loads(response_text)
         except Exception:
-            match = re.search(r'(\{.*\})', response_text, re.DOTALL)
-            if match:
-                try:
-                    parsed_data = json.loads(match.group(1))
-                except Exception:
-                    parsed_data = {"raw_response": response_text}
-            else:
+            decoder = json.JSONDecoder()
+            parsed_data = None
+            for idx, ch in enumerate(response_text):
+                if ch == "{":
+                    try:
+                        parsed_data, _ = decoder.raw_decode(response_text[idx:])
+                        break
+                    except Exception:
+                        continue
+            if parsed_data is None:
                 parsed_data = {"raw_response": response_text}
 
         findings.append(

@@ -7,6 +7,7 @@ and a rich hierarchical forensic tree breakdown with --deep / --details.
 from __future__ import annotations
 from typing import Any, Dict, List, Optional
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.panel import Panel
 from rich.table import Table
 from rich.tree import Tree
@@ -36,9 +37,10 @@ class CliDashboard:
 
         verdict = record.authenticity_verdict or {}
         is_auth = verdict.get("is_authentic")
-        conf_pct = int(verdict.get("confidence_score", 0.5) * 100)
+        raw_conf = verdict.get("confidence_score", 0.5)
+        conf_pct = int(float(raw_conf if raw_conf is not None else 0.5) * 100)
         risk = str(verdict.get("risk_level", "UNKNOWN")).upper()
-        label = verdict.get("verdict_label", "Inconclusive")
+        label = str(verdict.get("verdict_label", "Inconclusive"))
 
         if is_auth is True:
             v_style = "bold white on dark_green"
@@ -80,12 +82,12 @@ class CliDashboard:
         date_orig = next((f.value for f in record.fields if f.name.lower() in ("datetimeoriginal", "createdate", "created")), None)
         dim_f = next((f.value for f in record.findings if f.name == "image_dimensions"), None)
 
-        left_table.add_row("Device Make:", str(make) if make else "[dim]Not specified[/dim]")
-        left_table.add_row("Device Model:", str(model) if model else "[dim]Not specified[/dim]")
+        left_table.add_row("Device Make:", markup_escape(str(make)) if make else "[dim]Not specified[/dim]")
+        left_table.add_row("Device Model:", markup_escape(str(model)) if model else "[dim]Not specified[/dim]")
         if lens:
-            left_table.add_row("Lens Model:", str(lens))
-        left_table.add_row("Software/Editor:", str(software) if software else "[dim]None recorded (Direct Capture)[/dim]")
-        left_table.add_row("Capture Date:", str(date_orig) if date_orig else "[dim]No timestamp[/dim]")
+            left_table.add_row("Lens Model:", markup_escape(str(lens)))
+        left_table.add_row("Software/Editor:", markup_escape(str(software)) if software else "[dim]None recorded (Direct Capture)[/dim]")
+        left_table.add_row("Capture Date:", markup_escape(str(date_orig)) if date_orig else "[dim]No timestamp[/dim]")
         if dim_f and isinstance(dim_f, dict):
             left_table.add_row("Dimensions:", f"{dim_f.get('width')} x {dim_f.get('height')} px ({dim_f.get('mode', '')})")
 
@@ -105,7 +107,7 @@ class CliDashboard:
         gps_f = next((f.value for f in record.findings if f.name in ("gps_coordinates_claimed", "gps_location_fix")), None)
         solar_f = next((f.value for f in record.findings if f.name == "solar_chronolocation_claimed"), None)
 
-        if gps_f and isinstance(gps_f, dict) and gps_f.get("latitude") is not None:
+        if gps_f and isinstance(gps_f, dict) and gps_f.get("latitude") is not None and gps_f.get("longitude") is not None:
             lat = float(gps_f.get("latitude"))
             lon = float(gps_f.get("longitude"))
             place = gps_f.get("nearest_place") or gps_f.get("closest_city")
@@ -125,13 +127,14 @@ class CliDashboard:
                 right_table.add_row("GPS (Lat, Lon):", f"[bold white]{lat_lon_str}[/bold white]")
                 right_table.add_row("DMS Format:", f"[dim]{dms_str}[/dim]")
                 if place:
-                    right_table.add_row("Nearest City:", f"{place}, {country}" if country else str(place))
+                    place_str = f"{place}, {country}" if country else str(place)
+                    right_table.add_row("Nearest City:", markup_escape(place_str))
                 if tz:
-                    right_table.add_row("Timezone:", str(tz))
+                    right_table.add_row("Timezone:", markup_escape(str(tz)))
                 if alt is not None:
-                    right_table.add_row("Altitude:", f"{alt} meters")
+                    right_table.add_row("Altitude:", f"{markup_escape(str(alt))} meters")
                 if solar_f and isinstance(solar_f, dict):
-                    phase = solar_f.get("day_phase", "Daylight")
+                    phase = markup_escape(str(solar_f.get("day_phase", "Daylight")))
                     el = solar_f.get("solar_elevation_degrees", 0.0)
                     az = solar_f.get("solar_azimuth_degrees", 0.0)
                     right_table.add_row("Solar Chrono:", f"{phase} (Elevation: {el}°, Azimuth: {az}°)")
@@ -153,7 +156,7 @@ class CliDashboard:
         trailing_units = [u for u in record.structural_units if "TRAILING" in u.name or "CARVED" in u.name]
         if trailing_units:
             t_msg = f"[bold red]✖ FOUND {len(trailing_units)} TRAILING DATA STREAM(S)[/bold red]: " + ", ".join(
-                f"{u.description} ({u.length:,} B @ 0x{u.offset:X})" for u in trailing_units
+                f"{markup_escape(str(u.description or u.name))} ({u.length:,} B @ 0x{u.offset:X})" for u in trailing_units
             )
             threats_table.add_row("[bold red]Trailing Payload[/bold red]", t_msg)
         else:
@@ -162,7 +165,7 @@ class CliDashboard:
         media_units = [u for u in record.structural_units if "EMBEDDED_IMAGE" in u.name or "PREVIEW" in u.name or "THUMBNAIL" in u.name]
         if media_units:
             m_msg = f"[bold cyan]Found {len(media_units)} embedded asset(s)[/bold cyan]: " + ", ".join(
-                f"{u.name.replace('EMBEDDED_IMAGE:', '')} ({u.length:,} B)" for u in media_units[:5]
+                f"{markup_escape(u.name.replace('EMBEDDED_IMAGE:', ''))} ({u.length:,} B)" for u in media_units[:5]
             )
             if len(media_units) > 5:
                 m_msg += f" ... (+{len(media_units) - 5} more)"
@@ -189,7 +192,7 @@ class CliDashboard:
             for fld in record.fields[:12]:
                 tag_off = f"0x{fld.offset:X}" if fld.offset is not None else "-"
                 val_loc = f"0x{fld.value_offset:X}" if fld.value_offset is not None else "-"
-                meta_table.add_row(fld.name, fld.standard, tag_off, val_loc, str(fld.value)[:55])
+                meta_table.add_row(markup_escape(fld.name), markup_escape(fld.standard), tag_off, val_loc, markup_escape(str(fld.value)[:55]))
 
             console.print(meta_table)
             if len(record.fields) > 12:
@@ -198,15 +201,15 @@ class CliDashboard:
     @classmethod
     def render_deep_tree(cls, record: AnalysisRecord, console: Console) -> None:
         """Renders an exhaustive hierarchical forensic tree breakdown."""
-        tree = Tree(f"[bold white on blue] matazero DEEP FORENSIC TREE [/bold white on blue] — [bold]{record.file_path}[/bold] ({record.file_size:,} B)")
+        tree = Tree(f"[bold white on blue] matazero DEEP FORENSIC TREE [/bold white on blue] — [bold]{markup_escape(record.file_path)}[/bold] ({record.file_size:,} B)")
 
         c_tree = tree.add("[bold cyan]1. Container Structure & Units[/bold cyan]")
         for u in record.structural_units:
-            c_tree.add(f"[bold]{u.name}[/bold] (Offset: 0x{u.offset:X}, Length: {u.length:,} B) — {u.description}")
+            c_tree.add(f"[bold]{markup_escape(u.name)}[/bold] (Offset: 0x{u.offset:X}, Length: {u.length:,} B) — {markup_escape(str(u.description or ''))}")
 
         b_tree = tree.add(f"[bold yellow]2. Metadata Blocks ({len(record.metadata_blocks)} blocks)[/bold yellow]")
         for b in record.metadata_blocks:
-            b_tree.add(f"[bold]{b.kind}[/bold] @ 0x{b.offset:X} ({b.length:,} B) — Source: {b.source_unit}")
+            b_tree.add(f"[bold]{markup_escape(b.kind)}[/bold] @ 0x{b.offset:X} ({b.length:,} B) — Source: {markup_escape(str(b.source_unit or ''))}")
 
         f_tree = tree.add(f"[bold green]3. Complete Metadata Field Inventory ({len(record.fields)} fields)[/bold green]")
         for fld in record.fields:
@@ -214,7 +217,7 @@ class CliDashboard:
             val_off_str = f"Val @ 0x{fld.value_offset:X}" if fld.value_offset is not None else ""
             locs = ", ".join(filter(None, [off_str, val_off_str]))
             loc_disp = f" ({locs})" if locs else ""
-            f_tree.add(f"[bold]{fld.name}[/bold] [{fld.standard}]{loc_disp} = [cyan]{fld.value}[/cyan]")
+            f_tree.add(f"[bold]{markup_escape(fld.name)}[/bold] [{markup_escape(fld.standard)}]{loc_disp} = [cyan]{markup_escape(str(fld.value))}[/cyan]")
 
         findings_tree = tree.add("[bold magenta]4. Forensic Findings (Tiers 1–7)[/bold magenta]")
         for t in range(1, 8):
@@ -222,7 +225,7 @@ class CliDashboard:
             if tier_findings:
                 t_branch = findings_tree.add(f"[bold]Tier {t} Findings ({len(tier_findings)})[/bold]")
                 for f in tier_findings:
-                    t_branch.add(f"[bold]{f.name}[/bold] [{f.confidence.value}] — Extractor: {f.extractor}\nValue: {f.value}")
+                    t_branch.add(f"[bold]{markup_escape(f.name)}[/bold] [{f.confidence.value}] — Extractor: {markup_escape(f.extractor)}\nValue: {markup_escape(str(f.value))}")
 
         h_tree = tree.add("[bold white]5. Cryptographic Hashes & Integrity[/bold white]")
         h_tree.add(f"File SHA-256: {record.sha256}")

@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Dict, Any
 
 from rich.console import Console
+from rich.markup import escape
 from rich.table import Table
 from rich.panel import Panel
 from rich.text import Text
@@ -82,8 +83,8 @@ class StegoRenderer:
             anomaly_str = "[bold red]ANOMALOUS (Uniform Pairs)[/bold red]" if st.get("uniform_lsb_pairing_suspected") else "[green]NORMAL (Natural Variance)[/green]"
             chi_table.add_row(
                 ch.capitalize(),
-                str(st.get("chi_square_stat", "-")),
-                str(st.get("degrees_of_freedom", "-")),
+                escape(str(st.get("chi_square_stat", "-"))),
+                escape(str(st.get("degrees_of_freedom", "-"))),
                 anomaly_str,
             )
 
@@ -92,7 +93,7 @@ class StegoRenderer:
         if result.saved_bitplane_files:
             console.print(f"\n[green][OK] Exported {len(result.saved_bitplane_files)} bitplane slice images:[/green]")
             for f in result.saved_bitplane_files:
-                console.print(f"  • {f}")
+                console.print(f"  • {escape(str(f))}")
 
     @classmethod
     def render_json(cls, result: StegoAnalysisResult) -> str:

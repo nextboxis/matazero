@@ -44,6 +44,8 @@ class PngContainerReader(ContainerReader):
 
         offset = 8
         iend_seen = False
+        metadata_bytes_budget = 32 * 1024 * 1024
+        metadata_bytes_used = 0
 
         while offset < size:
             try:
@@ -67,7 +69,6 @@ class PngContainerReader(ContainerReader):
             except Exception:
                 chunk_type = f"CHUNK_{chunk_type_bytes.hex()}"
 
-            total_chunk_length = 12 + data_length
             data_offset = offset + 8
 
             if data_offset + data_length + 4 > size:
@@ -80,11 +81,16 @@ class PngContainerReader(ContainerReader):
                     )
                 )
                 data_length = max(0, size - data_offset - 4)
+                total_chunk_length = min(size - offset, 12 + data_length)
+            else:
+                total_chunk_length = 12 + data_length
 
             METADATA_CHUNKS = {"eXIf", "tEXt", "zTXt", "iTXt", "iCCP", "tIME", "pHYs", "cHRM", "gAMA", "sRGB"}
             if chunk_type in METADATA_CHUNKS:
-                read_len = min(data_length, reader.max_read_size)
+                remaining_meta = max(0, metadata_bytes_budget - metadata_bytes_used)
+                read_len = min(data_length, reader.max_read_size, remaining_meta)
                 payload_bytes = reader.read_bytes(data_offset, read_len) if read_len > 0 else b""
+                metadata_bytes_used += len(payload_bytes)
                 unit_payload = payload_bytes[:4096]
             else:
                 unit_payload = reader.read_bytes(data_offset, min(data_length, 4096)) if data_length > 0 else b""
@@ -146,17 +152,30 @@ class PngContainerReader(ContainerReader):
 
             if chunk_type == "IEND":
                 iend_seen = True
-                if offset < size:
-                    trailing_len = size - offset
+                if data_length != 0:
+                    diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=f"Anomalous PNG IEND chunk declares non-zero length ({data_length} bytes); checking trailing data past standard 12-byte IEND.",
+                            source="png_reader",
+                            offset=offset - total_chunk_length,
+                        )
+                    )
+                    # Standard IEND is 4 (len) + 4 ('IEND') + 4 (CRC) = 12 bytes
+                    trailing_start = (offset - total_chunk_length) + 12
+                else:
+                    trailing_start = offset
+                if trailing_start < size:
+                    trailing_len = size - trailing_start
                     units.append(
                         StructuralUnit(
                             name="TRAILING_DATA",
-                            offset=offset,
+                            offset=trailing_start,
                             length=trailing_len,
-                            data_offset=offset,
+                            data_offset=trailing_start,
                             data_length=trailing_len,
                             description=f"Appended trailing bytes ({trailing_len} bytes) after IEND",
-                            payload=reader.read_bytes(offset, min(trailing_len, 4096)),
+                            payload=reader.read_bytes(trailing_start, min(trailing_len, 4096)),
                         )
                     )
                 break

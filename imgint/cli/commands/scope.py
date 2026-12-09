@@ -5,8 +5,9 @@ from typing import Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 
-from imgint.cli.commands._utils import ExitCode, expand_targets
+from imgint.cli.commands._utils import ExitCode
 from imgint.core.governance.scope import AuthorizationScope, ScopeValidationError
 
 console = Console(highlight=False)
@@ -40,8 +41,8 @@ def scope_create(case_id: str, purpose: str, legal_basis: str, authorising_party
         expiry_date=exp_date,
     )
     auth_scope.save_to_file(out_path, secret_key=secret)
-    console.print(f"[green][OK][/green] Authorization scope created at [bold]{out_path}[/bold]")
-    console.print(f"  Case ID:     {case_id}")
+    console.print(f"[green][OK][/green] Authorization scope created at [bold]{markup_escape(str(out_path))}[/bold]")
+    console.print(f"  Case ID:     {markup_escape(str(case_id))}")
     console.print(f"  Expiry:      {exp_date}")
     console.print(f"  Scope Hash:  {auth_scope.scope_hash}")
     if secret:
@@ -55,48 +56,12 @@ def scope_validate(scope_file: str, secret: Optional[str]) -> None:
     """Validate the integrity and expiration status of a scope file."""
     try:
         s = AuthorizationScope.load_from_file(scope_file, secret_key=secret)
-        console.print(f"[green][OK] Scope is VALID[/green]")
-        console.print(f"  Case ID:     {s.case_id}")
-        console.print(f"  Purpose:     {s.purpose}")
-        console.print(f"  Legal Basis: {s.legal_basis}")
-        console.print(f"  Expires:     {s.expiry_date}")
+        console.print("[green][OK] Scope is VALID[/green]")
+        console.print(f"  Case ID:     {markup_escape(str(s.case_id))}")
+        console.print(f"  Purpose:     {markup_escape(str(s.purpose))}")
+        console.print(f"  Legal Basis: {markup_escape(str(s.legal_basis))}")
+        console.print(f"  Expires:     {markup_escape(str(s.expiry_date))}")
         console.print(f"  Scope Hash:  {s.scope_hash}")
     except ScopeValidationError as e:
-        err_console.print(f"[red][X] Scope INVALID: {e}[/red]")
+        err_console.print(f"[red][X] Scope INVALID: {markup_escape(str(e))}[/red]")
         sys.exit(ExitCode.SCOPE_ERROR)
-
-
-_expand_file_targets = expand_targets
-
-
-def _apply_record_filter(rec, filter_expr: Optional[str]) -> bool:
-    """Applies high-level forensic query filters to analysis records."""
-    if not filter_expr:
-        return True
-    expr = filter_expr.strip().lower()
-    if expr in ("has_gps", "gps"):
-        return any(f.name == "gps_coordinates_claimed" for f in rec.findings)
-    if expr in ("has_payload", "payload", "carve"):
-        return any(f.name == "trailing_data_detected" for f in rec.findings)
-    if expr in ("authentic=false", "modified", "tampered"):
-        return any(f.name == "authenticity_verdict" and f.value.get("is_authentic") is False for f in rec.findings)
-    if expr in ("authentic=true", "authentic"):
-        return any(f.name == "authenticity_verdict" and f.value.get("is_authentic") is True for f in rec.findings)
-    if expr.startswith("tier="):
-        try:
-            t_num = int(expr.split("=")[1])
-            return any(f.tier == t_num for f in rec.findings)
-        except Exception:
-            pass
-    return True
-
-
-def _apply_field_selection(rec, select_fields: Optional[str]) -> None:
-    """Filters metadata fields to only requested field names."""
-    if not select_fields:
-        return
-    names = {n.strip().lower() for n in select_fields.split(",") if n.strip()}
-    rec.fields = [
-        f for f in rec.fields
-        if f.name.lower() in names or (f.tag_id and f.tag_id.lower() in names)
-    ]

@@ -4,6 +4,7 @@ from pathlib import Path
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 
 from imgint.core.source.reader import BoundedReader
@@ -22,13 +23,13 @@ def probe(target: str) -> None:
     with BoundedReader(p) as reader:
         detected = FormatDetector.detect(reader)
 
-        console.print(f"[bold cyan]matazero Container Probe[/bold cyan] — {p.name} ({detected.format_name})")
-        console.print(f"MIME: {detected.mime_type} | Size: {reader.size:,} bytes | Magic: {detected.magic_hex}\n")
+        console.print(f"[bold cyan]matazero Container Probe[/bold cyan] — {markup_escape(p.name)} ({markup_escape(str(detected.format_name))})")
+        console.print(f"MIME: {markup_escape(str(detected.mime_type))} | Size: {reader.size:,} bytes | Magic: {markup_escape(str(detected.magic_hex))}\n")
 
         registry = create_default_container_registry()
         container_reader = registry.get_reader(detected.format_name)
         if not container_reader:
-            err_console.print(f"[red]Unsupported container format: {detected.format_name}[/red]")
+            err_console.print(f"[red]Unsupported container format: {markup_escape(str(detected.format_name))}[/red]")
             sys.exit(3)
 
         units, blocks, diags = container_reader.read(reader)
@@ -40,7 +41,7 @@ def probe(target: str) -> None:
     table.add_column("Description", style="cyan")
 
     for u in units:
-        table.add_row(f"0x{u.offset:06X}", u.name, f"{u.length:,} B", u.description or "")
+        table.add_row(f"0x{u.offset:06X}", markup_escape(str(u.name)), f"{u.length:,} B", markup_escape(str(u.description or "")))
 
     console.print(table)
 
@@ -51,7 +52,7 @@ def probe(target: str) -> None:
         block_table.add_column("Length", justify="right")
         block_table.add_column("Source Unit", style="cyan")
         for b in blocks:
-            block_table.add_row(b.kind, f"0x{b.offset:06X}", f"{b.length:,} B", b.source_unit or "")
+            block_table.add_row(markup_escape(str(b.kind)), f"0x{b.offset:06X}", f"{b.length:,} B", markup_escape(str(b.source_unit or "")))
         console.print(block_table)
 
         std_registry = create_default_standard_registry()
@@ -79,6 +80,14 @@ def probe(target: str) -> None:
                 val_str = str(f.value)
                 if len(val_str) > 40:
                     val_str = val_str[:37] + "..."
-                field_table.add_row(f.name, f.standard, f.tag_id or "-", tag_off_str, val_off_str, len_str, val_str)
+                field_table.add_row(
+                    markup_escape(str(f.name)),
+                    markup_escape(str(f.standard)),
+                    markup_escape(str(f.tag_id or "-")),
+                    tag_off_str,
+                    val_off_str,
+                    len_str,
+                    markup_escape(val_str),
+                )
 
             console.print(field_table)

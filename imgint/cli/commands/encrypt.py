@@ -8,6 +8,7 @@ from typing import Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.panel import Panel
 from rich.text import Text
 from PIL import Image
@@ -57,11 +58,14 @@ def encrypt(
         if not out_file:
             out_file = str(target_path.parent / f"encrypted-{target_path.stem}.enc")
         try:
+            out_p = Path(out_file)
+            if out_p.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink output path: {out_p}")
             AesImageCipher.encrypt_file(target_path, out_file, password)
-            console.print(Panel(f"[bold green]File successfully encrypted into forensic container:[/bold green] {out_file}", title="matazero Encrypt"))
+            console.print(Panel(f"[bold green]File successfully encrypted into forensic container:[/bold green] {markup_escape(str(out_file))}", title="matazero Encrypt"))
             return
         except Exception as e:
-            err_console.print(f"[bold red]Container encryption failed:[/bold red] {e}")
+            err_console.print(f"[bold red]Container encryption failed:[/bold red] {markup_escape(str(e))}")
             sys.exit(ExitCode.GENERIC_ERROR)
 
     if not out_file:
@@ -71,28 +75,32 @@ def encrypt(
         import json
         from PIL.PngImagePlugin import PngInfo
 
-        img = Image.open(target_path)
+        Image.MAX_IMAGE_PIXELS = 64_000_000
         pnginfo = PngInfo()
 
-        if effective_method == "mulberry32":
-            enc_img = Mulberry32Cipher.encrypt(img, password)
-        elif effective_method == "chaos":
-            orig_w, orig_h = img.size
-            enc_img = ArnoldCatMapCipher.encrypt(img)
-            pnginfo.add_text(
-                "matazero_crypto",
-                json.dumps({"mode": "CHAOS", "original_width": orig_w, "original_height": orig_h}),
-            )
-        elif effective_method in ("aes-256-gcm", "aes-256-cbc"):
-            aes_mode = "gcm" if "gcm" in effective_method else "cbc"
-            enc_img, crypto_meta = AesImageCipher.encrypt_pixels(img, password, mode=aes_mode)
-            pnginfo.add_text("matazero_crypto", json.dumps(crypto_meta))
-        else:
-            enc_img = Mulberry32Cipher.encrypt(img, password)
+        with Image.open(target_path) as raw_img:
+            if effective_method == "mulberry32":
+                enc_img = Mulberry32Cipher.encrypt(raw_img, password)
+            elif effective_method == "chaos":
+                orig_w, orig_h = raw_img.size
+                enc_img = ArnoldCatMapCipher.encrypt(raw_img, password=password)
+                pnginfo.add_text(
+                    "matazero_crypto",
+                    json.dumps({"mode": "CHAOS", "original_width": orig_w, "original_height": orig_h}),
+                )
+            elif effective_method in ("aes-256-gcm", "aes-256-cbc"):
+                aes_mode = "gcm" if "gcm" in effective_method else "cbc"
+                enc_img, crypto_meta = AesImageCipher.encrypt_pixels(raw_img, password, mode=aes_mode)
+                pnginfo.add_text("matazero_crypto", json.dumps(crypto_meta))
+            else:
+                enc_img = Mulberry32Cipher.encrypt(raw_img, password)
 
-        enc_img.save(out_file, format="PNG", pnginfo=pnginfo)
+        out_p = Path(out_file)
+        if out_p.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink output path: {out_p}")
+        enc_img.save(out_p, format="PNG", pnginfo=pnginfo)
     except Exception as e:
-        err_console.print(f"[bold red]Encryption failed:[/bold red] {e}")
+        err_console.print(f"[bold red]Encryption failed:[/bold red] {markup_escape(str(e))}")
         sys.exit(ExitCode.GENERIC_ERROR)
 
     masked_pwd = "*" * min(len(password), 8) + f" ({len(password)} chars)"

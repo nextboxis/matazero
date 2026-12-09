@@ -211,21 +211,22 @@ class GeoTimeAnalyzer(Analyzer):
                 )
 
 
-        if alt_raw:
+        if alt_raw is not None:
             alt_m = self._convert_rational_to_float(alt_raw)
-            if alt_ref in (1, "1"):
-                alt_m = -alt_m
-            findings.append(
-                Finding(
-                    name="gps_altitude_claimed",
-                    value={"altitude_meters": round(alt_m, 2)},
-                    tier=5,
-                    extractor="geotime_analyzer",
-                    confidence=Confidence.DERIVED,
-                    caveat="Altitude claim from device barometric/GPS sensor; precision varies widely.",
-                    provenance=Provenance(source_layer="analyzer", extractor="geotime_analyzer"),
+            if alt_m is not None:
+                if alt_ref in (1, "1"):
+                    alt_m = -alt_m
+                findings.append(
+                    Finding(
+                        name="gps_altitude_claimed",
+                        value={"altitude_meters": round(alt_m, 2)},
+                        tier=5,
+                        extractor="geotime_analyzer",
+                        confidence=Confidence.DERIVED,
+                        caveat="Altitude claim from device barometric/GPS sensor; precision varies widely.",
+                        provenance=Provenance(source_layer="analyzer", extractor="geotime_analyzer"),
+                    )
                 )
-            )
 
         dop_value: Optional[float] = None
         if dop_raw:
@@ -398,9 +399,16 @@ class GeoTimeAnalyzer(Analyzer):
 
         if offset_time and coords_valid and lon_dec is not None and lat_dec is not None:
             try:
-                sign = -1 if offset_time.startswith("-") else 1
-                parts = offset_time.lstrip("+-").split(":")
-                hours = int(parts[0]) + (int(parts[1]) / 60.0 if len(parts) > 1 else 0)
+                off_str = str(offset_time).strip()
+                sign = -1 if off_str.startswith("-") else 1
+                clean_off = off_str.lstrip("+-")
+                if ":" in clean_off:
+                    parts = clean_off.split(":")
+                    hours = int(parts[0]) + (int(parts[1]) / 60.0 if len(parts) > 1 else 0.0)
+                elif len(clean_off) == 4 and clean_off.isdigit():
+                    hours = int(clean_off[:2]) + (int(clean_off[2:]) / 60.0)
+                else:
+                    hours = float(clean_off)
                 claimed_tz_offset = sign * hours
 
                 iana_zone = GeoLocator.get_timezone(lat_dec, lon_dec)
@@ -543,7 +551,7 @@ class GeoTimeAnalyzer(Analyzer):
 
         return findings, diagnostics
 
-    def _convert_dms_to_decimal(self, dms_raw: Any, ref: str) -> float:
+    def _convert_dms_to_decimal(self, dms_raw: Any, ref: str) -> Optional[float]:
         if not dms_raw:
             return None
 
@@ -575,7 +583,7 @@ class GeoTimeAnalyzer(Analyzer):
         try:
             if isinstance(val, (list, tuple)) and len(val) == 2:
                 num, den = val
-                return float(num) / float(den) if den != 0 else float(num)
+                return float(num) / float(den) if den != 0 else None
             return float(val)
         except Exception:
             return None

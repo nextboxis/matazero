@@ -28,7 +28,11 @@ def ask(
     out_fmt: str,
 ) -> None:
     """Interrogate an evidence image using your local Ollama vision model."""
-    client = OllamaClient(host=host)
+    try:
+        client = OllamaClient(host=host)
+    except ValueError as e:
+        err_console.print(f"[bold red]Invalid --host:[/bold red] {e}")
+        sys.exit(1)
     if not client.is_available():
         err_console.print(
             f"[bold red][X] Cannot connect to Ollama at {host}[/bold red]\n"

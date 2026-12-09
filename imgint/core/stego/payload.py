@@ -26,13 +26,20 @@ LSB_MAGIC = b"MATA_LSB\x01"  # 9 bytes header
 class LsbStego:
     """Least Significant Bit (LSB) steganographic carrier injector and extractor."""
 
+    PBKDF2_ITERATIONS_V1 = 50_000
+    PBKDF2_ITERATIONS = 600_000
+    FLAG_ENCRYPTED = 0x01
+    FLAG_V2_KDF_AAD = 0x02
+    MAX_IMAGE_PIXELS = 64_000_000
+
     @classmethod
-    def _derive_key(cls, password: str, salt: bytes) -> bytes:
+    def _derive_key(cls, password: str, salt: bytes, iterations: Optional[int] = None) -> bytes:
+        iters = cls.PBKDF2_ITERATIONS if iterations is None else int(iterations)
         kdf = PBKDF2HMAC(
             algorithm=hashes.SHA256(),
             length=32,
             salt=salt,
-            iterations=50_000,
+            iterations=iters,
             backend=default_backend(),
         )
         return kdf.derive(password.encode("utf-8"))
@@ -51,33 +58,49 @@ class LsbStego:
         If output_path is provided, saves to disk and returns total bytes embedded.
         If output_path is None, returns the PIL Image with embedded payload.
         """
+        if bits_per_channel != 1:
+            raise ValueError("Only 1 bit per channel is currently supported for LSB injection.")
+
+        payload_bytes = message.encode("utf-8") if isinstance(message, str) else message
+        if len(payload_bytes) == 0:
+            raise ValueError("LSB payload must not be empty.")
+
         if isinstance(image, Image.Image):
             img = image.convert("RGB")
         else:
-            img = Image.open(image).convert("RGB")
-        arr = np.array(img)
+            Image.MAX_IMAGE_PIXELS = cls.MAX_IMAGE_PIXELS
+            with Image.open(image) as raw_img:
+                if raw_img.width * raw_img.height > cls.MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"Carrier image ({raw_img.width}x{raw_img.height}) exceeds safety cap ({cls.MAX_IMAGE_PIXELS:,} pixels)."
+                    )
+                img = raw_img.convert("RGB")
+        try:
+            arr = np.array(img)
+        finally:
+            if not isinstance(image, Image.Image):
+                img.close()
         h, w, c = arr.shape
         capacity_bits = h * w * c * bits_per_channel
         capacity_bytes = capacity_bits // 8
 
-        payload_bytes = message.encode("utf-8") if isinstance(message, str) else message
-
-        flags = 0
+        payload_len = len(payload_bytes)
         if password:
-            flags |= 0x01
+            flags = cls.FLAG_ENCRYPTED | cls.FLAG_V2_KDF_AAD
+            header_prefix = LSB_MAGIC + bytes([flags]) + struct.pack(">I", payload_len)
             salt = os.urandom(16)
             iv = os.urandom(12)
-            key = cls._derive_key(password, salt)
+            key = cls._derive_key(password, salt, iterations=cls.PBKDF2_ITERATIONS)
             aesgcm = AESGCM(key)
-            encrypted = aesgcm.encrypt(iv, payload_bytes, None)
+            encrypted = aesgcm.encrypt(iv, payload_bytes, header_prefix)
             body = salt + iv + encrypted
-            payload_len = len(payload_bytes)
         else:
+            flags = 0
+            header_prefix = LSB_MAGIC + bytes([flags]) + struct.pack(">I", payload_len)
             body = payload_bytes
-            payload_len = len(payload_bytes)
 
         # Header: MAGIC (9B) | Flags (1B) | PayloadLen (4B) | Body
-        packet = LSB_MAGIC + bytes([flags]) + struct.pack(">I", payload_len) + body
+        packet = header_prefix + body
         if len(packet) > capacity_bytes:
             raise ValueError(
                 f"Payload size ({len(packet)} bytes) exceeds image LSB capacity ({capacity_bytes} bytes)."
@@ -86,17 +109,14 @@ class LsbStego:
         # Convert packet to bit array
         packet_bits = np.unpackbits(np.frombuffer(packet, dtype=np.uint8))
         flat_arr = arr.reshape(-1)
-
-        if bits_per_channel == 1:
-            flat_arr[: len(packet_bits)] = (flat_arr[: len(packet_bits)] & 0xFE) | packet_bits
-        elif bits_per_channel == 2:
-            pass  # Standard 1 bpc preferred for maximum forensic subtlety
-        else:
-            raise ValueError("Only 1 bit per channel is currently supported for LSB injection.")
+        flat_arr[: len(packet_bits)] = (flat_arr[: len(packet_bits)] & 0xFE) | packet_bits
 
         out_img = Image.fromarray(flat_arr.reshape((h, w, c)), mode="RGB")
         if output_path:
-            out_img.save(output_path, format="PNG")
+            out_p = Path(output_path)
+            if out_p.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink output path: {out_p}")
+            out_img.save(out_p, format="PNG")
             return len(packet)
         return out_img
 
@@ -110,8 +130,18 @@ class LsbStego:
         if isinstance(image, Image.Image):
             img = image.convert("RGB")
         else:
-            img = Image.open(image).convert("RGB")
-        arr = np.array(img)
+            Image.MAX_IMAGE_PIXELS = cls.MAX_IMAGE_PIXELS
+            with Image.open(image) as raw_img:
+                if raw_img.width * raw_img.height > cls.MAX_IMAGE_PIXELS:
+                    raise ValueError(
+                        f"Carrier image ({raw_img.width}x{raw_img.height}) exceeds safety cap ({cls.MAX_IMAGE_PIXELS:,} pixels)."
+                    )
+                img = raw_img.convert("RGB")
+        try:
+            arr = np.array(img)
+        finally:
+            if not isinstance(image, Image.Image):
+                img.close()
         flat_arr = arr.reshape(-1)
 
         # Extract bitstream from plane 0
@@ -134,14 +164,15 @@ class LsbStego:
             offset = len(LSB_MAGIC)
             flags = raw_extracted[offset]
             offset += 1
-            is_enc = bool(flags & 0x01)
+            is_enc = bool(flags & cls.FLAG_ENCRYPTED)
+            is_v2 = bool(flags & cls.FLAG_V2_KDF_AAD)
             meta["is_encrypted"] = is_enc
 
             (payload_len,) = struct.unpack(">I", raw_extracted[offset : offset + 4])
             offset += 4
 
             required_end = offset + (28 + payload_len + 16 if is_enc else payload_len)
-            if payload_len == 0 or required_end > len(raw_extracted):
+            if required_end > len(raw_extracted):
                 raise ValueError(
                     f"Corrupted or truncated LSB header: claimed payload length ({payload_len:,} bytes) exceeds carrier capacity ({len(raw_extracted):,} bytes)."
                 )
@@ -152,6 +183,7 @@ class LsbStego:
                     raise ValueError(
                         f"Embedded payload is encrypted with AES-256-GCM. Passkey required to decrypt."
                     )
+                header_prefix = LSB_MAGIC + bytes([flags]) + struct.pack(">I", payload_len)
                 salt = raw_extracted[offset : offset + 16]
                 offset += 16
                 iv = raw_extracted[offset : offset + 12]
@@ -159,9 +191,16 @@ class LsbStego:
                 # Ciphertext length is payload_len + 16 (tag)
                 ciphertext = raw_extracted[offset : offset + payload_len + 16]
 
-                key = cls._derive_key(password, salt)
+                if is_v2:
+                    key = cls._derive_key(password, salt, iterations=cls.PBKDF2_ITERATIONS)
+                    aad: Optional[bytes] = header_prefix
+                else:
+                    # Backwards compatibility for legacy v1 (50k PBKDF2, no AAD)
+                    key = cls._derive_key(password, salt, iterations=cls.PBKDF2_ITERATIONS_V1)
+                    aad = None
+
                 aesgcm = AESGCM(key)
-                plain = aesgcm.decrypt(iv, ciphertext, None)
+                plain = aesgcm.decrypt(iv, ciphertext, aad)
                 try:
                     meta["recovered_text"] = plain.decode("utf-8")
                 except UnicodeDecodeError:
@@ -195,20 +234,50 @@ class LsbStego:
 class TrailingPayload:
     """Carves, decrypts, and extracts payloads appended past JPEG EOI or PNG IEND markers."""
 
+    TERMINATION_UNITS = {"EOI", "IEND", "TRAILER", "RIFF_HEADER", "PIXEL_ARRAY"}
+
     @classmethod
     def carve(cls, file_path: str | Path) -> Tuple[Optional[bytes], int]:
-        """Extracts trailing bytes past standard container termination markers."""
-        p = Path(file_path)
-        data = p.read_bytes()
+        """Extracts trailing bytes past standard container termination markers.
 
-        # JPEG EOI is \xFF\xD9
+        Walks container segments/chunks first so that embedded '\\xFF\\xD9' or 'IEND'
+        sequences inside EXIF thumbnails or trailing payloads do not corrupt the carve offset.
+        """
+        p = Path(file_path)
+        from imgint.core.source.reader import BoundedReader, SourceBoundsError
+        from imgint.core.sniff.detector import FormatDetector
+        from imgint.core.container import create_default_container_registry
+
+        try:
+            with BoundedReader(p) as reader:
+                detected = FormatDetector.detect(reader)
+                if detected.is_supported:
+                    creader = create_default_container_registry().get_reader(detected.format_name)
+                    if creader:
+                        units, _, _ = creader.read(reader)
+                        trailing_unit = next((u for u in units if u.name == "TRAILING_DATA"), None)
+                        if trailing_unit and trailing_unit.length > 0:
+                            return (
+                                reader.read_bytes(trailing_unit.offset, trailing_unit.length),
+                                trailing_unit.offset,
+                            )
+                        # Container parsed cleanly through its termination unit with no trailing payload.
+                        if any(u.name in cls.TERMINATION_UNITS for u in units):
+                            return None, -1
+
+                read_cap = min(reader.size, reader.max_read_size)
+                data = reader.read_bytes(0, read_cap)
+        except SourceBoundsError as e:
+            logger.warning("Trailing payload carve aborted due to source bounds limit on %s: %s", p, e)
+            return None, -1
+
+        # Fallback heuristic only when container parsing is unsupported or did not reach termination
         if data.startswith(b"\xFF\xD8"):
             eoi_idx = data.rfind(b"\xFF\xD9")
             if eoi_idx != -1 and eoi_idx + 2 < len(data):
                 trailing = data[eoi_idx + 2 :]
                 return trailing, eoi_idx + 2
 
-        # PNG IEND is IEND + 4 bytes CRC
         if data.startswith(b"\x89PNG"):
             iend_idx = data.rfind(b"IEND")
             if iend_idx != -1 and iend_idx + 8 < len(data):
@@ -241,19 +310,7 @@ class TrailingPayload:
             if not password:
                 return trailing, meta
 
-            min_len = len(MATA_CONTAINER_MAGIC) + 16 + 12 + 16
-            if len(trailing) < min_len:
-                raise ValueError(f"Truncated trailing encrypted container ({len(trailing)} bytes < {min_len} bytes).")
-
-            # Decrypt in-memory
-            magic_len = len(MATA_CONTAINER_MAGIC)
-            salt = trailing[magic_len : magic_len + 16]
-            iv = trailing[magic_len + 16 : magic_len + 28]
-            ciphertext = trailing[magic_len + 28 :]
-
-            key = AesImageCipher.derive_key(password, salt)
-            aesgcm = AESGCM(key)
-            decrypted = aesgcm.decrypt(iv, ciphertext, None)
+            decrypted = AesImageCipher.decrypt_container_bytes(trailing, password)
             meta["decrypted_length"] = len(decrypted)
             return decrypted, meta
 
@@ -278,17 +335,18 @@ class TrailingPayload:
         password: Optional[str] = None,
     ) -> int:
         """Appends payload past container end marker, with optional AES-256-GCM encryption."""
-        src_data = Path(file_path).read_bytes()
+        src_p = Path(file_path)
+        out_p = Path(output_path)
+        if out_p.is_symlink():
+            raise ValueError(f"Refusing to overwrite symlink output path: {out_p}")
+        if src_p.stat().st_size > 256 * 1024 * 1024:
+            raise ValueError("Carrier file exceeds 256 MB safety limit.")
+        src_data = src_p.read_bytes()
 
         if password:
-            salt = os.urandom(16)
-            iv = os.urandom(12)
-            key = AesImageCipher.derive_key(password, salt)
-            aesgcm = AESGCM(key)
-            ciphertext = aesgcm.encrypt(iv, payload_data, None)
-            to_append = MATA_CONTAINER_MAGIC + salt + iv + ciphertext
+            to_append = AesImageCipher.encrypt_container_bytes(payload_data, password)
         else:
             to_append = payload_data
 
-        Path(output_path).write_bytes(src_data + to_append)
+        out_p.write_bytes(src_data + to_append)
         return len(to_append)

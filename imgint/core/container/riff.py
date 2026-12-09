@@ -35,6 +35,9 @@ class RiffContainerReader(ContainerReader):
             )
             return units, blocks, diagnostics
 
+        riff_payload_size = reader.read_u32_le(4)
+        riff_end = min(size, 8 + riff_payload_size) if riff_payload_size >= 4 else size
+
         units.append(
             StructuralUnit(
                 name="RIFF_HEADER",
@@ -42,12 +45,13 @@ class RiffContainerReader(ContainerReader):
                 length=12,
                 data_offset=0,
                 data_length=12,
-                description="RIFF/WEBP Header",
+                description=f"RIFF/WEBP Header (Declared container size: {8 + riff_payload_size:,} bytes)",
             )
         )
 
         offset = 12
-        while offset < size:
+        METADATA_FOURCCS = {"EXIF", "XMP", "ICCP"}
+        while offset < riff_end:
             try:
                 reader.check_unit_budget()
             except SourceBoundsError as e:
@@ -56,33 +60,40 @@ class RiffContainerReader(ContainerReader):
                 )
                 break
 
-            if offset + 8 > size:
+            if offset + 8 > riff_end:
                 break
 
             fourcc_bytes = reader.read_bytes(offset, 4)
             fourcc = fourcc_bytes.decode("ascii", errors="replace")
+            fourcc_clean = fourcc.strip()
             chunk_size = reader.read_u32_le(offset + 4)
             padded_size = (chunk_size + 1) & ~1
             total_len = 8 + padded_size
 
             data_offset = offset + 8
-            data_len = min(chunk_size, size - data_offset) if data_offset <= size else 0
+            data_len = min(chunk_size, riff_end - data_offset) if data_offset <= riff_end else 0
 
-            payload_bytes = reader.read_bytes(data_offset, data_len)
+            if fourcc_clean in METADATA_FOURCCS:
+                read_len = min(data_len, reader.max_read_size)
+                payload_bytes = reader.read_bytes(data_offset, read_len) if read_len > 0 else b""
+                unit_payload = payload_bytes[:4096]
+            else:
+                unit_payload = reader.read_bytes(data_offset, min(data_len, 4096)) if data_len > 0 else b""
+                payload_bytes = unit_payload
 
             units.append(
                 StructuralUnit(
-                    name=f"RIFF_{fourcc.strip()}",
+                    name=f"RIFF_{fourcc_clean}",
                     offset=offset,
-                    length=min(total_len, size - offset),
+                    length=min(total_len, riff_end - offset),
                     data_offset=data_offset,
                     data_length=data_len,
                     description=f"WebP Chunk {fourcc}",
-                    payload=payload_bytes,
+                    payload=unit_payload,
                 )
             )
 
-            if fourcc.strip() == "EXIF":
+            if fourcc_clean == "EXIF":
                 raw_exif = payload_bytes
                 if raw_exif.startswith(b"Exif\x00\x00"):
                     raw_exif = raw_exif[6:]
@@ -90,32 +101,48 @@ class RiffContainerReader(ContainerReader):
                     MetadataBlock(
                         kind="EXIF",
                         offset=data_offset,
-                        length=data_len,
+                        length=len(raw_exif),
                         raw_bytes=raw_exif,
                         source_unit="WEBP_EXIF",
                     )
                 )
-            elif fourcc.strip() == "XMP":
+            elif fourcc_clean == "XMP":
                 blocks.append(
                     MetadataBlock(
                         kind="XMP",
                         offset=data_offset,
-                        length=data_len,
+                        length=len(payload_bytes),
                         raw_bytes=payload_bytes,
                         source_unit="WEBP_XMP",
                     )
                 )
-            elif fourcc.strip() == "ICCP":
+            elif fourcc_clean == "ICCP":
                 blocks.append(
                     MetadataBlock(
                         kind="ICC",
                         offset=data_offset,
-                        length=data_len,
+                        length=len(payload_bytes),
                         raw_bytes=payload_bytes,
                         source_unit="WEBP_ICCP",
                     )
                 )
 
+            if total_len <= 0:
+                break
             offset += total_len
+
+        if riff_end < size:
+            trailing_len = size - riff_end
+            units.append(
+                StructuralUnit(
+                    name="TRAILING_DATA",
+                    offset=riff_end,
+                    length=trailing_len,
+                    data_offset=riff_end,
+                    data_length=trailing_len,
+                    description=f"Appended trailing bytes ({trailing_len} bytes) after RIFF/WebP container",
+                    payload=reader.read_bytes(riff_end, min(trailing_len, 4096)),
+                )
+            )
 
         return units, blocks, diagnostics

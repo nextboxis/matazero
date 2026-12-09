@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 import json
+import re
 from pathlib import Path
 from typing import List, Optional
 
 from imgint.core.model.record import AnalysisRecord
 from imgint.core.repository.base import EvidenceRepository
 from imgint.core.report.renderer import ReportRenderer
+
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 class FilesystemEvidenceRepository(EvidenceRepository):
@@ -18,13 +21,24 @@ class FilesystemEvidenceRepository(EvidenceRepository):
         self.records_dir = self.root_dir / "records"
         self.records_dir.mkdir(parents=True, exist_ok=True)
 
+    def _resolve_record_path(self, sha256: str) -> Path:
+        if not isinstance(sha256, str) or not _SHA256_RE.match(sha256):
+            raise ValueError(f"Invalid SHA-256 identifier: {sha256!r}")
+        base = self.records_dir.resolve()
+        target = (base / f"{sha256.lower()}.json").resolve()
+        if not target.is_relative_to(base):
+            raise ValueError("Path traversal outside records directory is prohibited")
+        return target
+
     def save(self, record: AnalysisRecord) -> None:
-        dest_file = self.records_dir / f"{record.sha256}.json"
+        dest_file = self._resolve_record_path(record.sha256)
+        if dest_file.is_symlink():
+            raise ValueError("Refusing to overwrite symlink in repository")
         dest_file.write_text(ReportRenderer.render_json([record]), encoding="utf-8")
 
     def get_by_sha256(self, sha256: str) -> Optional[AnalysisRecord]:
-        target_file = self.records_dir / f"{sha256}.json"
-        if not target_file.exists():
+        target_file = self._resolve_record_path(sha256)
+        if not target_file.exists() or target_file.is_symlink():
             return None
         try:
             data = json.loads(target_file.read_text(encoding="utf-8"))
@@ -37,6 +51,11 @@ class FilesystemEvidenceRepository(EvidenceRepository):
                 sha256=data.get("sha256", sha256),
                 tool_version=data.get("tool_version", "2.0.0"),
                 corpus_version=data.get("corpus_version", "2026.08"),
+                scope_id=data.get("scope_id"),
+                timestamp_utc=data.get("timestamp_utc"),
+                data_stream_sha256=data.get("data_stream_sha256"),
+                authenticity_verdict=data.get("authenticity_verdict"),
+                not_established=data.get("not_established", []),
             )
             return rec
         except Exception:
@@ -55,8 +74,8 @@ class FilesystemEvidenceRepository(EvidenceRepository):
         return len(list(self.records_dir.glob("*.json")))
 
     def delete(self, sha256: str) -> bool:
-        target_file = self.records_dir / f"{sha256}.json"
-        if target_file.exists():
+        target_file = self._resolve_record_path(sha256)
+        if target_file.exists() and not target_file.is_symlink():
             target_file.unlink()
             return True
         return False

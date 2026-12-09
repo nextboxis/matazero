@@ -61,12 +61,13 @@ class TiffContainerReader(ContainerReader):
             )
         )
 
+        bounded_tiff_len = min(size, reader.max_read_size)
         blocks.append(
             MetadataBlock(
                 kind="EXIF",
                 offset=0,
-                length=size,
-                raw_bytes=reader.get_all_bytes(),
+                length=bounded_tiff_len,
+                raw_bytes=reader.read_bytes(0, bounded_tiff_len),
                 source_unit="TIFF_CONTAINER",
             )
         )
@@ -101,7 +102,7 @@ class TiffContainerReader(ContainerReader):
                     offset=ifd_offset,
                     length=ifd_len,
                     data_offset=ifd_offset + 2,
-                    data_length=entry_count * 12,
+                    data_length=max(0, min(entry_count * 12, ifd_len - 2)),
                     description=f"Image File Directory {ifd_index} ({entry_count} entries)",
                 )
             )

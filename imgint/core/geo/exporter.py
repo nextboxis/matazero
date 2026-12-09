@@ -4,11 +4,26 @@ from __future__ import annotations
 import html as _html
 import json
 import logging
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from imgint import __version__
+
 logger = logging.getLogger(__name__)
+
+
+def _safe_json_for_script(obj: Any) -> str:
+    """Safely serialize a Python object to JSON for embedding inside HTML <script> tags."""
+    return (
+        json.dumps(obj)
+        .replace("&", "\\u0026")
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
 
 
 class GeoExporter:
@@ -25,15 +40,22 @@ class GeoExporter:
         coordinates_list = []
 
         for idx, pt in enumerate(points):
-            lat = pt.get("latitude") or pt.get("y")
-            lon = pt.get("longitude") or pt.get("x")
+            lat = next((pt[k] for k in ("latitude", "lat", "y") if pt.get(k) is not None), None)
+            lon = next((pt[k] for k in ("longitude", "lon", "lng", "x") if pt.get(k) is not None), None)
             if lat is None or lon is None:
                 continue
 
-            if abs(float(lat)) < 0.0001 and abs(float(lon)) < 0.0001:
+            try:
+                lat_f = float(lat)
+                lon_f = float(lon)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(lat_f) and math.isfinite(lon_f)) or not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+                continue
+            if abs(lat_f) < 0.0001 and abs(lon_f) < 0.0001:
                 continue
 
-            coordinates_list.append([lon, lat])
+            coordinates_list.append([lon_f, lat_f])
             props = {
                 "id": idx + 1,
                 "file_name": pt.get("file_name", f"Target_{idx+1}"),
@@ -53,7 +75,7 @@ class GeoExporter:
                 "type": "Feature",
                 "geometry": {
                     "type": "Point",
-                    "coordinates": [lon, lat],
+                    "coordinates": [lon_f, lat_f],
                 },
                 "properties": props,
             }
@@ -94,7 +116,7 @@ class GeoExporter:
         geojson_doc = {
             "type": "FeatureCollection",
             "metadata": {
-                "generator": "matazero forensic geolocation engine v2.3.0",
+                "generator": f"matazero forensic geolocation engine v{__version__}",
                 "generated_utc": datetime.now(timezone.utc).isoformat(),
                 "title": title,
                 "feature_count": len(points),
@@ -114,14 +136,21 @@ class GeoExporter:
         """Generates a standalone, rich interactive Leaflet / OpenStreetMap HTML Map."""
         valid_points = []
         for idx, pt in enumerate(points):
-            lat = pt.get("latitude") or pt.get("y")
-            lon = pt.get("longitude") or pt.get("x")
+            lat = next((pt[k] for k in ("latitude", "lat", "y") if pt.get(k) is not None), None)
+            lon = next((pt[k] for k in ("longitude", "lon", "lng", "x") if pt.get(k) is not None), None)
             if lat is not None and lon is not None:
-                if abs(float(lat)) < 0.0001 and abs(float(lon)) < 0.0001:
+                try:
+                    lat_f = float(lat)
+                    lon_f = float(lon)
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(lat_f) and math.isfinite(lon_f)) or not (-90.0 <= lat_f <= 90.0 and -180.0 <= lon_f <= 180.0):
+                    continue
+                if abs(lat_f) < 0.0001 and abs(lon_f) < 0.0001:
                     continue
                 item = dict(pt)
-                item["lat"] = float(lat)
-                item["lon"] = float(lon)
+                item["lat"] = lat_f
+                item["lon"] = lon_f
                 item["idx"] = idx + 1
 
                 if geofence_geojson:
@@ -141,7 +170,7 @@ class GeoExporter:
                 from imgint.core.geo.locator import GeoLocator
                 gf_feats = GeoLocator.load_geojson_features(geofence_geojson)
                 if gf_feats:
-                    geofence_data_json = json.dumps({"type": "FeatureCollection", "features": gf_feats}).replace("</", r"<\/")
+                    geofence_data_json = _safe_json_for_script({"type": "FeatureCollection", "features": gf_feats})
             except Exception as e:
                 logger.warning("Failed to serialize geofence features for Leaflet export: %s", e)
 
@@ -156,7 +185,7 @@ class GeoExporter:
             center_lon = sum(p["lon"] for p in valid_points) / len(valid_points)
             zoom = 10
 
-        points_json = json.dumps(valid_points).replace("</", r"<\/")
+        points_json = _safe_json_for_script(valid_points)
         safe_title = _html.escape(str(title))
 
         html = f"""<!DOCTYPE html>
@@ -165,8 +194,8 @@ class GeoExporter:
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{safe_title}</title>
-    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
-    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="anonymous" referrerpolicy="no-referrer" />
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
     <style>
         :root {{
             --bg: #0d1117;
@@ -397,7 +426,7 @@ class GeoExporter:
                     fillColor: '#ff9900',
                     fillOpacity: 0.2
                 }}).addTo(map);
-                conePolygon.bindPopup(`<b>Camera Sightline & FOV Cone</b><br>Heading: ${{cone.heading_deg}}° (${{cone.heading_ref}})<br>HFOV: ${{cone.hfov_degrees}}°<br>Focal Length: ${{cone.focal_length_35mm || cone.focal_length_mm || '50'}}mm`);
+                conePolygon.bindPopup(`<b>Camera Sightline & FOV Cone</b><br>Heading: ${{esc(cone.heading_deg)}}° (${{esc(cone.heading_ref)}})<br>HFOV: ${{esc(cone.hfov_degrees)}}°<br>Focal Length: ${{esc(cone.focal_length_35mm || cone.focal_length_mm || '50')}}mm`);
             }}
         }});
 
@@ -405,12 +434,13 @@ class GeoExporter:
         if (geofenceGeoJson && geofenceGeoJson.features && geofenceGeoJson.features.length > 0) {{
             const geofenceLayer = L.geoJSON(geofenceGeoJson, {{
                 style: function(feature) {{
+                    const props = (feature && feature.properties) || {{}};
                     return {{
-                        color: feature.properties.stroke || '#00ffcc',
-                        weight: feature.properties['stroke-width'] || 2,
-                        opacity: feature.properties['stroke-opacity'] || 0.85,
-                        fillColor: feature.properties.fill || '#00ffcc',
-                        fillOpacity: feature.properties['fill-opacity'] || 0.12,
+                        color: props.stroke || '#00ffcc',
+                        weight: props['stroke-width'] || 2,
+                        opacity: props['stroke-opacity'] || 0.85,
+                        fillColor: props.fill || '#00ffcc',
+                        fillOpacity: props['fill-opacity'] || 0.12,
                         dashArray: '4, 6'
                     }};
                 }},
@@ -453,12 +483,17 @@ class GeoExporter:
 
         track_coords = []
         for idx, pt in enumerate(points):
-            lat = pt.get("latitude") or pt.get("lat") or pt.get("y")
-            lon = pt.get("longitude") or pt.get("lon") or pt.get("x")
+            lat = next((pt[k] for k in ("latitude", "lat", "y") if pt.get(k) is not None), None)
+            lon = next((pt[k] for k in ("longitude", "lon", "lng", "x") if pt.get(k) is not None), None)
             if lat is None or lon is None:
                 continue
-            lat = float(lat)
-            lon = float(lon)
+            try:
+                lat = float(lat)
+                lon = float(lon)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(lat) and math.isfinite(lon)) or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                continue
             if abs(lat) < 0.0001 and abs(lon) < 0.0001:
                 continue
 
@@ -553,7 +588,7 @@ class GeoExporter:
         safe_track_name = _html.escape(str(track_name))
         lines = [
             '<?xml version="1.0" encoding="UTF-8"?>',
-            '<gpx version="1.1" creator="matazero forensic toolkit v2.3.0" xmlns="http://www.topografix.com/GPX/1/1">',
+            f'<gpx version="1.1" creator="matazero forensic toolkit v{__version__}" xmlns="http://www.topografix.com/GPX/1/1">',
             "  <metadata>",
             f"    <name>{safe_track_name}</name>",
             f"    <time>{now_utc}</time>",
@@ -564,13 +599,18 @@ class GeoExporter:
         ]
 
         for pt in points:
-            lat = pt.get("latitude") or pt.get("y")
-            lon = pt.get("longitude") or pt.get("x")
+            lat = next((pt[k] for k in ("latitude", "lat", "y") if pt.get(k) is not None), None)
+            lon = next((pt[k] for k in ("longitude", "lon", "lng", "x") if pt.get(k) is not None), None)
             if lat is None or lon is None:
                 continue
 
-            lat = float(lat)
-            lon = float(lon)
+            try:
+                lat = float(lat)
+                lon = float(lon)
+            except (TypeError, ValueError):
+                continue
+            if not (math.isfinite(lat) and math.isfinite(lon)) or not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+                continue
             if abs(lat) < 0.0001 and abs(lon) < 0.0001:
                 continue
 

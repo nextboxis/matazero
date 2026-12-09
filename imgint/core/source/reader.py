@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import mmap
+import stat
 import struct
 from pathlib import Path
 from typing import Optional, Union
@@ -31,7 +32,12 @@ class BoundedReader:
             self._size = len(source)
         else:
             self._path = Path(source)
-            self._size = self._path.stat().st_size
+            st = self._path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise SourceBoundsError(
+                    f"Target '{self._path}' is not a regular file (special files/FIFOs/devices are rejected)."
+                )
+            self._size = st.st_size
             if self._size > max_file_size:
                 raise SourceBoundsError(
                     f"File size {self._size:,} bytes exceeds maximum allowed "
@@ -49,7 +55,13 @@ class BoundedReader:
                         self._file_obj.close()
                         self._file_obj = None
                     with open(self._path, "rb") as f:
-                        self._buffer = f.read()
+                        buf = f.read(max_file_size + 1)
+                    if len(buf) > max_file_size:
+                        raise SourceBoundsError(
+                            f"File read exceeded maximum allowed {max_file_size:,} bytes."
+                        )
+                    self._buffer = buf
+                    self._size = len(buf)
 
         self.max_read_size = max_read_size
         self.max_file_size = max_file_size

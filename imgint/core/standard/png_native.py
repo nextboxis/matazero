@@ -17,12 +17,17 @@ class PngNativeParser(BlockParser):
     @classmethod
     def _safe_zlib_decompress(cls, compressed_data: bytes) -> bytes:
         decomp = zlib.decompressobj()
-        out = decomp.decompress(compressed_data, cls.MAX_DECOMPRESSED_TEXT_SIZE)
-        if decomp.unconsumed_tail:
+        out = decomp.decompress(compressed_data, cls.MAX_DECOMPRESSED_TEXT_SIZE + 1)
+        if len(out) > cls.MAX_DECOMPRESSED_TEXT_SIZE or decomp.unconsumed_tail:
             raise ValueError(
                 f"Decompressed PNG text exceeds maximum safety limit ({cls.MAX_DECOMPRESSED_TEXT_SIZE:,} bytes); possible zlib bomb."
             )
-        return out + decomp.flush(cls.MAX_DECOMPRESSED_TEXT_SIZE - len(out))
+        tail = decomp.flush()
+        if len(out) + len(tail) > cls.MAX_DECOMPRESSED_TEXT_SIZE:
+            raise ValueError(
+                f"Decompressed PNG text exceeds maximum safety limit ({cls.MAX_DECOMPRESSED_TEXT_SIZE:,} bytes); possible zlib bomb."
+            )
+        return out + tail
 
     def handles(self, kind: str) -> bool:
         return kind in ("PNG_TEXT", "PNG_NATIVE")

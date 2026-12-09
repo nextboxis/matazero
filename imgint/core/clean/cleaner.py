@@ -1,6 +1,7 @@
 """Lossless metadata stripper for self-audit privacy cleaning per SRD FR-12 and FR-10.9."""
 
 from __future__ import annotations
+import os
 import struct
 from pathlib import Path
 from typing import Optional, Tuple
@@ -38,9 +39,13 @@ class MetadataCleaner:
 
         if output_path:
             out_p = Path(output_path)
+            if out_p.is_symlink():
+                raise ValueError(f"Refusing to overwrite symlink output path: {out_p}")
             out_p.parent.mkdir(parents=True, exist_ok=True)
-            with open(out_p, "wb") as f:
+            tmp_p = out_p.with_name(f".{out_p.name}.tmp")
+            with open(tmp_p, "wb") as f:
                 f.write(cleaned)
+            os.replace(tmp_p, out_p)
 
         return cleaned, orig_size, clean_size
 
@@ -54,7 +59,12 @@ class MetadataCleaner:
         offset = 2
         size = len(data)
 
-        ALLOWED_MARKERS = {0xE0, 0xDB, 0xC4, 0xC0, 0xC1, 0xC2, 0xC3, 0xDD, 0xDA}
+        ALLOWED_MARKERS = {
+            0xE0, 0xEE, 0xDB, 0xC4, 0xCC,
+            0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7,
+            0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF,
+            0xDD, 0xDA,
+        }
 
         while offset < size:
             if data[offset] != 0xFF:
@@ -113,7 +123,7 @@ class MetadataCleaner:
         offset = 8
         size = len(data)
 
-        CRITICAL_CHUNKS = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS"}
+        CRITICAL_CHUNKS = {b"IHDR", b"PLTE", b"IDAT", b"IEND", b"tRNS", b"gAMA", b"cHRM", b"sRGB"}
 
         while offset + 8 <= size:
             chunk_len = struct.unpack(">I", data[offset : offset + 4])[0]
@@ -141,17 +151,19 @@ class MetadataCleaner:
         out_chunks = bytearray()
         offset = 12
         size = len(data)
+        riff_payload_size = struct.unpack("<I", data[4:8])[0]
+        riff_end = min(size, 8 + riff_payload_size) if riff_payload_size >= 4 else size
         METADATA_CHUNKS = {b"EXIF", b"XMP ", b"ICCP"}
 
-        while offset + 8 <= size:
+        while offset + 8 <= riff_end:
             chunk_fourcc = data[offset : offset + 4]
             chunk_len = struct.unpack("<I", data[offset + 4 : offset + 8])[0]
             padded_len = chunk_len + (chunk_len % 2)
             total_len = 8 + padded_len
 
-            if offset + total_len > size:
+            if offset + total_len > riff_end:
                 if chunk_fourcc not in METADATA_CHUNKS:
-                    out_chunks.extend(data[offset:])
+                    out_chunks.extend(data[offset:riff_end])
                 break
 
             if chunk_fourcc not in METADATA_CHUNKS:

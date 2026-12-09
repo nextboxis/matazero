@@ -177,8 +177,9 @@ class ClusterEngine:
         groups: Dict[str, List[ClusteredItem]] = {}
         for it in items:
             key_parts = []
-            if it.camera_make or it.camera_model:
-                key_parts.append(f"{it.camera_make or ''} {it.camera_model or ''}".strip())
+            cam_label = f"{it.camera_make or ''} {it.camera_model or ''}".strip()
+            if cam_label:
+                key_parts.append(cam_label)
             else:
                 key_parts.append("Unknown / Stripped Camera")
             if it.serial_number:
@@ -240,7 +241,8 @@ class ClusterEngine:
                 dlat = math.radians(lat2 - lat1)
                 dlon = math.radians(lon2 - lon1)
                 a = math.sin(dlat / 2) ** 2 + math.cos(math.radians(lat1)) * math.cos(math.radians(lat2)) * math.sin(dlon / 2) ** 2
-                c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+                a = min(1.0, max(0.0, a))
+                c = 2 * math.atan2(math.sqrt(a), math.sqrt(1.0 - a))
                 dist = 6371.0 * c
 
                 if dist <= radius_km:
@@ -284,15 +286,22 @@ class ClusterEngine:
             group = [item]
 
             if item.phash:
-                val1 = int(item.phash, 16)
-                for j, other in enumerate(items):
-                    if j in visited or not other.phash:
-                        continue
-                    val2 = int(other.phash, 16)
-                    h_dist = bin(val1 ^ val2).count("1")
-                    if h_dist <= 5:
-                        visited.add(j)
-                        group.append(other)
+                try:
+                    val1 = int(item.phash, 16)
+                except ValueError:
+                    val1 = None
+                if val1 is not None:
+                    for j, other in enumerate(items):
+                        if j in visited or not other.phash:
+                            continue
+                        try:
+                            val2 = int(other.phash, 16)
+                        except ValueError:
+                            continue
+                        h_dist = bin(val1 ^ val2).count("1")
+                        if h_dist <= 5:
+                            visited.add(j)
+                            group.append(other)
 
             clusters.append(
                 EvidenceCluster(

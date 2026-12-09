@@ -4,10 +4,12 @@ from __future__ import annotations
 import csv
 import io
 import json
+from datetime import timezone
 from pathlib import Path
 from typing import Dict, Any
 
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 from rich.panel import Panel
 from rich.text import Text
@@ -70,10 +72,10 @@ class TimelineExporter:
             table.add_row(
                 str(idx),
                 ts_str,
-                ev.file_name,
+                markup_escape(ev.file_name),
                 delta_str,
-                ev.timestamp_source,
-                cam_str,
+                markup_escape(ev.timestamp_source),
+                markup_escape(cam_str),
                 drift_str,
             )
 
@@ -83,6 +85,13 @@ class TimelineExporter:
     def to_json(cls, report: TimelineReport) -> str:
         return json.dumps(report.to_dict(), indent=2)
 
+    @staticmethod
+    def _sanitize_csv_cell(val: Any) -> str:
+        s = str(val) if val is not None else ""
+        if s and s[0] in ("=", "+", "-", "@", "\t", "\r"):
+            return "'" + s
+        return s
+
     @classmethod
     def to_plaso_csv(cls, report: TimelineReport) -> str:
         """Exports timeline in Plaso / Timesketch 7-column CSV format."""
@@ -91,7 +100,9 @@ class TimelineExporter:
         writer.writerow(["datetime", "timestamp_desc", "source", "source_long", "message", "parser", "display_name", "tag"])
 
         for ev in report.events:
-            dt_str = ev.primary_timestamp.strftime("%Y-%m-%dT%H:%M:%S+00:00")
+            ts = ev.primary_timestamp
+            ts_utc = ts.astimezone(timezone.utc) if ts.tzinfo is not None else ts.replace(tzinfo=timezone.utc)
+            dt_str = ts_utc.strftime("%Y-%m-%dT%H:%M:%S+00:00")
             msg = f"Evidence Image: {ev.file_name} (SHA-256: {ev.sha256[:16]}...) | Camera: {ev.camera_make or ''} {ev.camera_model or ''}".strip()
             if ev.camera_clock_drift_seconds is not None:
                 msg += f" | Clock Drift: {ev.camera_clock_drift_seconds:+.1f}s"
@@ -99,12 +110,12 @@ class TimelineExporter:
 
             writer.writerow([
                 dt_str,
-                ev.timestamp_source,
+                cls._sanitize_csv_cell(ev.timestamp_source),
                 "IMAGE",
                 "Digital Image Forensics (matazero)",
-                msg,
+                cls._sanitize_csv_cell(msg),
                 "matazero_timeline",
-                ev.file_name,
+                cls._sanitize_csv_cell(ev.file_name),
                 tag,
             ])
 

@@ -313,7 +313,23 @@ class AnalysisPipeline:
 
         for u in units:
             if u.name == "TRAILING_DATA":
-                trailing_info = TrailingDataExtractor.analyze(u, reader.get_all_bytes())
+                try:
+                    read_len = min(u.length, reader.max_read_size)
+                    slice_bytes = reader.read_bytes(u.offset, read_len) if read_len > 0 else b""
+                    rel_unit = StructuralUnit(
+                        name=u.name,
+                        offset=0,
+                        length=len(slice_bytes),
+                        data_offset=0,
+                        data_length=len(slice_bytes),
+                        description=u.description,
+                        payload=u.payload,
+                    )
+                    trailing_info = TrailingDataExtractor.analyze(rel_unit, slice_bytes)
+                    trailing_info.offset = u.offset
+                    trailing_info.length = u.length
+                except Exception:
+                    trailing_info = TrailingDataExtractor.analyze(u, u.payload or b"")
                 record.add_finding(
                     Finding(
                         name="trailing_data_detected",
@@ -360,6 +376,14 @@ class AnalysisPipeline:
                                 source=analyzer.id,
                             )
                 for skill in skill_reg.get_skills_for_tier(tier, ctx.format_name):
+                    manifest = skill_reg.get_manifest(skill.id)
+                    if manifest and manifest.requires_network and not self.allow_network:
+                        record.add_diagnostic(
+                            level="warning",
+                            message=f"Skill {skill.id} requires network access and was skipped (use --allow-network to enable).",
+                            source=skill.id,
+                        )
+                        continue
                     if self.scope and self.scope.is_analyzer_permitted(skill.id, tier):
                         try:
                             f_list, d_list = skill.analyze(ctx)
@@ -387,7 +411,7 @@ class AnalysisPipeline:
                 )
 
         # Tier 6 Crypto / Scrambler heuristic detection
-        if 6 in self.selected_tiers:
+        if 6 in self.selected_tiers and (not self.scope or self.scope.is_analyzer_permitted("encryption_detector", 6)):
             try:
                 from imgint.core.crypto.detector import EncryptionDetector
                 enc_res = EncryptionDetector.analyze_file(ctx.file_path)
@@ -404,7 +428,11 @@ class AnalysisPipeline:
                         )
                     )
             except Exception as e:
-                pass
+                record.add_diagnostic(
+                    level="warning",
+                    message=f"Encryption detection skipped/failed: {e}",
+                    source="encryption_detector",
+                )
 
         for f in record.findings:
             if f.name == "image_data_stream_sha256":

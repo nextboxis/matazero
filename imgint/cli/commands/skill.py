@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 from rich.panel import Panel
 from rich.text import Text
@@ -24,7 +25,7 @@ def skill_list() -> None:
     skills = registry.list_skills()
 
     if not skills:
-        console.print("[dim]No external skills discovered in ~/.matazero/skills or ./.matazero/skills.[/dim]")
+        console.print("[dim]No external skills discovered in ~/.matazero/skills (or $MATAZERO_SKILLS_DIR).[/dim]")
         return
 
     table = Table(title=f"Discovered Forensic Skills ({len(skills)} Loaded)", border_style="cyan")
@@ -37,12 +38,12 @@ def skill_list() -> None:
 
     for s in skills:
         table.add_row(
-            s.id,
-            s.name,
-            s.version,
+            markup_escape(str(s.id)),
+            markup_escape(str(s.name)),
+            markup_escape(str(s.version)),
             str(s.target_tier),
-            ", ".join(s.supported_formats),
-            s.description,
+            markup_escape(", ".join(s.supported_formats)),
+            markup_escape(str(s.description or "")),
         )
 
     console.print(table)
@@ -56,7 +57,7 @@ def skill_info(skill_id: str) -> None:
     skill = registry.get_skill(skill_id)
 
     if not skill:
-        err_console.print(f"[red]Skill '{skill_id}' not found in registry.[/red]")
+        err_console.print(f"[red]Skill '{markup_escape(str(skill_id))}' not found in registry.[/red]")
         return
 
     panel_content = Text()
@@ -74,4 +75,4 @@ def skill_info(skill_id: str) -> None:
     panel_content.append(f"{'Required' if skill.requires_decode else 'No'}\n", style="white")
     panel_content.append(f"\nDescription:\n", style="bold dim")
     panel_content.append(f"{skill.description or 'No description provided.'}\n", style="white")
-    console.print(Panel(panel_content, title=f"Skill: {skill.name}", border_style="cyan"))
+    console.print(Panel(panel_content, title=f"Skill: {markup_escape(str(skill.name))}", border_style="cyan"))

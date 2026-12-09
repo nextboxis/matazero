@@ -72,6 +72,8 @@ class IptcParser(BlockParser):
 
         return fields, findings, diagnostics
 
+    MAX_IPTC_RECORDS = 512
+
     def _parse_iptc_records(
         self,
         data: bytes,
@@ -81,12 +83,17 @@ class IptcParser(BlockParser):
     ) -> None:
         size = len(data)
         curr = 0
+        parsed = 0
 
-        while curr + 5 <= size:
+        while curr + 5 <= size and parsed < self.MAX_IPTC_RECORDS:
             tag_marker = data[curr]
             if tag_marker != 0x1C:
-                curr += 1
+                next_marker = data.find(b"\x1c", curr + 1)
+                if next_marker == -1:
+                    break
+                curr = next_marker
                 continue
+            parsed += 1
 
             record_num = data[curr + 1]
             dataset_num = data[curr + 2]

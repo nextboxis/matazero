@@ -130,24 +130,32 @@ class GifContainerReader(ContainerReader):
 
                 block_start = offset
                 offset += 2
-                while offset < reader.size:
+                sub_blocks = 0
+                MAX_SUB_BLOCKS = 65536
+                while offset < reader.size and sub_blocks < MAX_SUB_BLOCKS:
                     sub_len_b = reader.read_bytes(offset, 1)
                     if not sub_len_b:
                         break
                     sub_len = sub_len_b[0]
                     offset += 1
+                    sub_blocks += 1
                     if sub_len == 0:
                         break
-                    offset += sub_len
+                    offset = min(reader.size, offset + sub_len)
+                if sub_blocks >= MAX_SUB_BLOCKS:
+                    diagnostics.append(
+                        Diagnostic(level="warning", message="GIF extension sub-block budget exceeded; halting scan", source="gif_reader", offset=offset)
+                    )
+                    break
 
-                ext_len = offset - block_start
+                ext_len = max(0, offset - block_start)
                 units.append(
                     StructuralUnit(
                         name=ext_name,
                         offset=block_start,
                         length=ext_len,
                         data_offset=block_start + 2,
-                        data_length=ext_len - 2,
+                        data_length=max(0, ext_len - 2),
                         description=desc,
                     )
                 )
@@ -155,26 +163,35 @@ class GifContainerReader(ContainerReader):
             elif intro == b"\x2C":
                 frame_count += 1
                 img_start = offset
-                offset += 10
-                if offset > reader.size:
+                if img_start + 10 > reader.size:
                     break
+                offset += 10
                 packed = reader.read_bytes(img_start + 9, 1)[0]
                 if packed & 0x80:
                     lct_size = 3 * (2 ** ((packed & 0x07) + 1))
-                    offset += lct_size
+                    offset = min(reader.size, offset + lct_size)
 
-                offset += 1
-                while offset < reader.size:
+                if offset < reader.size:
+                    offset += 1
+                sub_blocks = 0
+                MAX_SUB_BLOCKS = 65536
+                while offset < reader.size and sub_blocks < MAX_SUB_BLOCKS:
                     sub_len_b = reader.read_bytes(offset, 1)
                     if not sub_len_b:
                         break
                     sub_len = sub_len_b[0]
                     offset += 1
+                    sub_blocks += 1
                     if sub_len == 0:
                         break
-                    offset += sub_len
+                    offset = min(reader.size, offset + sub_len)
+                if sub_blocks >= MAX_SUB_BLOCKS:
+                    diagnostics.append(
+                        Diagnostic(level="warning", message="GIF image frame sub-block budget exceeded; halting scan", source="gif_reader", offset=offset)
+                    )
+                    break
 
-                img_len = offset - img_start
+                img_len = max(0, offset - img_start)
                 units.append(
                     StructuralUnit(
                         name=f"FRAME_{frame_count}",

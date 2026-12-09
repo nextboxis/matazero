@@ -22,21 +22,29 @@ class SandboxRunner:
         "KEY", "TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH",
         "PROXY", "COOKIE", "SESSION", "PRIVATE",
     )
+    _ALLOWED_ENV_KEYS = frozenset({
+        "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATHEXT",
+        "TEMP", "TMP", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+        "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TERM",
+        "VIRTUAL_ENV", "CONDA_PREFIX",
+    })
 
     @classmethod
     def _build_sanitized_env(cls, repo_root: str) -> Dict[str, str]:
-        """Constructs a minimal, credential-scrubbed environment for the child worker per ADR-004."""
+        """Constructs a minimal, allowlisted and credential-scrubbed environment per ADR-004."""
         env: Dict[str, str] = {}
         for k, v in os.environ.items():
             k_upper = k.upper()
+            if k_upper not in cls._ALLOWED_ENV_KEYS:
+                continue
             if any(tok in k_upper for tok in cls._SENSITIVE_ENV_TOKENS):
                 continue
             env[k] = v
 
-        existing_pythonpath = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = f"{repo_root}{os.pathsep}{existing_pythonpath}" if existing_pythonpath else repo_root
+        env["PYTHONPATH"] = repo_root
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PYTHONNOUSERSITE"] = "1"
+        env["PYTHONSAFEPATH"] = "1"
         env["NO_PROXY"] = "*"
         return env
 

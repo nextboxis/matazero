@@ -88,21 +88,30 @@ class IndicatorsAnalyzer(Analyzer):
             sandbox_res = SandboxRunner.run_decode_tasks(ctx.file_path, tasks=["ela"])
             if sandbox_res.get("success") and "tasks" in sandbox_res:
                 ela_data = sandbox_res["tasks"].get("ela", {})
-                findings.append(
-                    Finding(
-                        name="indicator_error_level_analysis",
-                        value=ela_data,
-                        tier=6,
-                        extractor="sandboxed_ela",
-                        confidence=Confidence.INDICATIVE,
-                        caveat=(
-                            "CRITICAL CAVEAT: Error Level Analysis (ELA) indicates compression error rate differences. "
-                            "High ELA variance naturally occurs at high-contrast edges, fine textures, text, and flat backgrounds. "
-                            "It MUST NEVER be interpreted as proof of splicing or manipulation without independent corroboration."
-                        ),
-                        provenance=Provenance(source_layer="sandbox", extractor="sandboxed_ela"),
+                if "error" in ela_data:
+                    diagnostics.append(
+                        Diagnostic(
+                            level="warning",
+                            message=f"Sandboxed ELA task failed: {ela_data['error']}",
+                            source="indicators_analyzer",
+                        )
                     )
-                )
+                else:
+                    findings.append(
+                        Finding(
+                            name="indicator_error_level_analysis",
+                            value=ela_data,
+                            tier=6,
+                            extractor="sandboxed_ela",
+                            confidence=Confidence.INDICATIVE,
+                            caveat=(
+                                "CRITICAL CAVEAT: Error Level Analysis (ELA) indicates compression error rate differences. "
+                                "High ELA variance naturally occurs at high-contrast edges, fine textures, text, and flat backgrounds. "
+                                "It MUST NEVER be interpreted as proof of splicing or manipulation without independent corroboration."
+                            ),
+                            provenance=Provenance(source_layer="sandbox", extractor="sandboxed_ela"),
+                        )
+                    )
 
         return findings, diagnostics
 

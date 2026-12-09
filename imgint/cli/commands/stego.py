@@ -6,6 +6,7 @@ from typing import Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.panel import Panel
 
 from imgint.cli.commands._utils import resolve_scope, ExitCode
@@ -38,8 +39,6 @@ def stego(
     """Deep Steganography Inspection, LSB/Trailing Payload Extraction & Injection."""
     auth_scope = resolve_scope(scope_path, self_audit, require_scope=False, err_console=err_console)
 
-    from imgint.core.stego import LsbStego, TrailingPayload
-
     # Handle Injection
     if inject_text:
         target_path = Path(target)
@@ -53,14 +52,14 @@ def stego(
                     f"[bold green]Message embedded successfully![/bold green]\n"
                     f"Embedded Size: [cyan]{embedded_bytes}[/cyan] bytes\n"
                     f"Encrypted: [yellow]{bool(password)}[/yellow]\n"
-                    f"Carrier Saved To: [bold cyan]{dest}[/bold cyan]",
+                    f"Carrier Saved To: [bold cyan]{markup_escape(str(dest))}[/bold cyan]",
                     title="matazero Stego Injection",
                     border_style="green",
                 )
             )
             return
         except Exception as e:
-            err_console.print(f"[bold red]Stego injection failed:[/bold red] {e}")
+            err_console.print(f"[bold red]Stego injection failed:[/bold red] {markup_escape(str(e))}")
             sys.exit(ExitCode.GENERIC_ERROR)
 
     # Handle Extraction
@@ -78,7 +77,7 @@ def stego(
                     console.print(
                         Panel(
                             f"[bold green]Recovered Hidden LSB Message:[/bold green]\n\n"
-                            f"[white]{text_content}[/white]\n\n"
+                            f"[white]{markup_escape(str(text_content))}[/white]\n\n"
                             f"[dim]Encrypted: {lsb_meta.get('is_encrypted')} | Bytes: {len(lsb_data)}[/dim]",
                             title="matazero LSB Payload Extraction",
                             border_style="green",
@@ -95,9 +94,9 @@ def stego(
                     )
                 if out_file:
                     Path(out_file).write_bytes(lsb_data)
-                    console.print(f"[green][OK] Extracted payload written to {out_file}[/green]")
+                    console.print(f"[green][OK] Extracted payload written to {markup_escape(str(out_file))}[/green]")
         except Exception as e:
-            err_console.print(f"[yellow][!] LSB extraction error:[/yellow] {e}")
+            err_console.print(f"[yellow][!] LSB extraction error:[/yellow] {markup_escape(str(e))}")
 
         # 2. Try Trailing payload extraction
         try:
@@ -107,7 +106,7 @@ def stego(
                 console.print(
                     Panel(
                         f"[bold green]Recovered Trailing Carrier Payload:[/bold green]\n"
-                        f"Payload Type: [cyan]{tr_meta.get('payload_type')}[/cyan]\n"
+                        f"Payload Type: [cyan]{markup_escape(str(tr_meta.get('payload_type')))}[/cyan]\n"
                         f"Offset: [dim]{tr_meta.get('offset')}[/dim] | Length: [dim]{tr_meta.get('length')} bytes[/dim]\n"
                         f"Encrypted: [yellow]{tr_meta.get('is_encrypted')}[/yellow]",
                         title="matazero Trailing Data Extraction",
@@ -117,9 +116,9 @@ def stego(
                 if out_file:
                     dest = out_file if not Path(out_file).exists() else f"{out_file}.trailing"
                     Path(dest).write_bytes(tr_data)
-                    console.print(f"[green][OK] Trailing payload written to {dest}[/green]")
+                    console.print(f"[green][OK] Trailing payload written to {markup_escape(str(dest))}[/green]")
         except Exception as e:
-            err_console.print(f"[yellow][!] Trailing payload extraction error:[/yellow] {e}")
+            err_console.print(f"[yellow][!] Trailing payload extraction error:[/yellow] {markup_escape(str(e))}")
 
         if not found_any:
             console.print("[yellow][!] No embedded matazero LSB or trailing carrier payload detected.[/yellow]")
@@ -132,7 +131,7 @@ def stego(
         rendered = StegoRenderer.render_json(result)
         if out_file:
             Path(out_file).write_text(rendered, encoding="utf-8")
-            console.print(f"[green][OK] Stego report written to {out_file}[/green]")
+            console.print(f"[green][OK] Stego report written to {markup_escape(str(out_file))}[/green]")
         else:
             print(rendered)
     else:
@@ -140,4 +139,4 @@ def stego(
         if out_file:
             rendered = StegoRenderer.render_json(result)
             Path(out_file).write_text(rendered, encoding="utf-8")
-            console.print(f"\n[green][OK] Full stego data written to {out_file}[/green]")
+            console.print(f"\n[green][OK] Full stego data written to {markup_escape(str(out_file))}[/green]")

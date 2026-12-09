@@ -5,10 +5,11 @@ from typing import List, Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 
 from imgint.cli.commands._utils import resolve_scope, expand_targets
 from imgint.core.pipeline import AnalysisPipeline
-from imgint.core.cluster import ClusterEngine, ClusterRenderer
+from imgint.core.cluster import ClusterEngine, ClusterReport, ClusterRenderer
 
 console = Console(highlight=False)
 err_console = Console(stderr=True, highlight=False)
@@ -47,15 +48,27 @@ def cluster(
     pipeline = AnalysisPipeline(scope=auth_scope, selected_tiers={1, 2, 4, 5, 6})
     report = ClusterEngine.cluster(resolved_targets, strategy=strategy, geo_radius_km=geo_radius, pipeline=pipeline)
 
+    if show_outliers:
+        outlier_clusters = [c for c in report.clusters if any(it.is_outlier for it in c.items)]
+        report = ClusterReport(
+            total_images=report.total_images,
+            strategy=report.strategy,
+            clusters=outlier_clusters,
+            outliers=report.outliers,
+        )
+
     if out_fmt == "json":
         rendered = ClusterRenderer.render_json(report)
         if out_file:
             Path(out_file).write_text(rendered, encoding="utf-8")
-            console.print(f"[green][OK] Cluster data written to {out_file}[/green]")
+            console.print(f"[green][OK] Cluster data written to {markup_escape(str(out_file))}[/green]")
         else:
             print(rendered)
     else:
-        ClusterRenderer.render_terminal(report, console)
+        if show_outliers and not report.outliers:
+            console.print("[green]No single-image anomaly outliers detected outside main fleet.[/green]")
+        else:
+            ClusterRenderer.render_terminal(report, console)
         if out_file:
             Path(out_file).write_text(ClusterRenderer.render_json(report), encoding="utf-8")
-            console.print(f"\n[green][OK] Cluster data written to {out_file}[/green]")
+            console.print(f"\n[green][OK] Cluster data written to {markup_escape(str(out_file))}[/green]")

@@ -19,7 +19,9 @@ class CopyMoveDetector:
         similarity_threshold: float = 0.96,
     ) -> Dict[str, Any]:
         if isinstance(img_or_bytes, bytes):
-            img = Image.open(io.BytesIO(img_or_bytes)).convert("L")
+            Image.MAX_IMAGE_PIXELS = 64_000_000
+            with Image.open(io.BytesIO(img_or_bytes)) as raw:
+                img = raw.convert("L")
         elif isinstance(img_or_bytes, np.ndarray):
             if len(img_or_bytes.shape) == 3:
                 img = Image.fromarray(img_or_bytes.astype(np.uint8)).convert("L")
@@ -33,17 +35,20 @@ class CopyMoveDetector:
         scale = 1.0
         if max(w, h) > max_dim:
             scale = max_dim / float(max(w, h))
-            img = img.resize((int(w * scale), int(h * scale)), Image.Resampling.BILINEAR)
+            img = img.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
 
         arr = np.array(img, dtype=np.float32)
+        if isinstance(img_or_bytes, bytes):
+            img.close()
         height, width = arr.shape
 
         if height < block_size * 2 or width < block_size * 2:
             return {
                 "copy_move_detected": False,
                 "cloned_cluster_count": 0,
-                "shift_vectors": [],
+                "dominant_shift_vectors": [],
                 "cloned_regions": [],
+                "confidence": 0.0,
             }
 
         blocks = []
@@ -71,8 +76,9 @@ class CopyMoveDetector:
             return {
                 "copy_move_detected": False,
                 "cloned_cluster_count": 0,
-                "shift_vectors": [],
+                "dominant_shift_vectors": [],
                 "cloned_regions": [],
+                "confidence": 0.0,
             }
 
         blocks_arr = np.array(blocks)

@@ -69,8 +69,8 @@ class NDJSONGeoIngester:
             }
 
         name = (obj.get("name") or obj.get("city") or obj.get("place_name") or "").strip()
-        lat = obj.get("lat") or obj.get("latitude")
-        lon = obj.get("lon") or obj.get("longitude") or obj.get("lng")
+        lat = obj.get("lat") if obj.get("lat") is not None else obj.get("latitude")
+        lon = next((obj[k] for k in ("lon", "longitude", "lng") if obj.get(k) is not None), None)
 
         if not name or lat is None or lon is None:
             return None
@@ -132,8 +132,10 @@ class NDJSONGeoIngester:
                     for p in data.get("places", []):
                         name = p.get("name", "").strip().lower()
                         cc = p.get("country_code", "").strip().upper()
-                        lat = round(float(p.get("lat", 0.0)), 2)
-                        lon = round(float(p.get("lon", 0.0)), 2)
+                        raw_lat = p.get("lat")
+                        raw_lon = p.get("lon")
+                        lat = round(float(raw_lat if raw_lat is not None else 0.0), 2)
+                        lon = round(float(raw_lon if raw_lon is not None else 0.0), 2)
                         seen_keys.add((name, cc, lat, lon))
                         existing_places.append(p)
             except Exception:
@@ -143,8 +145,10 @@ class NDJSONGeoIngester:
         for place in cls.stream_file(ndjson_path):
             name = place.get("name", "").strip().lower()
             cc = place.get("country_code", "").strip().upper()
-            lat = round(float(place.get("lat", 0.0)), 2)
-            lon = round(float(place.get("lon", 0.0)), 2)
+            raw_lat = place.get("lat")
+            raw_lon = place.get("lon")
+            lat = round(float(raw_lat if raw_lat is not None else 0.0), 2)
+            lon = round(float(raw_lon if raw_lon is not None else 0.0), 2)
             key = (name, cc, lat, lon)
 
             if key not in seen_keys:
@@ -162,6 +166,7 @@ class NDJSONGeoIngester:
             "places": existing_places,
         }
 
+        target_p.parent.mkdir(parents=True, exist_ok=True)
         with open(target_p, "w", encoding="utf-8") as f:
             json.dump(output_data, f, indent=2, ensure_ascii=False)
 

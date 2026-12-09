@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Dict, Any
 
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 from rich.panel import Panel
 from rich.text import Text
@@ -75,11 +76,11 @@ class DiffRenderer:
             meta_table.add_column("Image B Value", style="green")
 
             for item in m_diff.added:
-                meta_table.add_row("[green]+ ADDED[/green]", item["field"], "-", str(item["value"])[:45])
+                meta_table.add_row("[green]+ ADDED[/green]", markup_escape(str(item["field"])), "-", markup_escape(str(item["value"])[:45]))
             for item in m_diff.removed:
-                meta_table.add_row("[red]- REMOVED[/red]", item["field"], str(item["value"])[:45], "-")
+                meta_table.add_row("[red]- REMOVED[/red]", markup_escape(str(item["field"])), markup_escape(str(item["value"])[:45]), "-")
             for item in m_diff.modified:
-                meta_table.add_row("[yellow]~ MODIFIED[/yellow]", item["field"], str(item["value_a"])[:35], str(item["value_b"])[:35])
+                meta_table.add_row("[yellow]~ MODIFIED[/yellow]", markup_escape(str(item["field"])), markup_escape(str(item["value_a"])[:35]), markup_escape(str(item["value_b"])[:35]))
 
             console.print(meta_table)
         else:

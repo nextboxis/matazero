@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 import hashlib
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
@@ -76,14 +77,18 @@ class PayloadCarver:
         if trailing_len <= 0 or terminal_offset >= reader.size:
             return None
 
-        trailing_bytes = reader.read_bytes(terminal_offset, trailing_len)
+        read_len = min(trailing_len, reader.max_read_size)
+        trailing_bytes = reader.read_bytes(terminal_offset, read_len)
         p_name, p_ext = cls.identify_type(trailing_bytes)
 
-        out_directory = Path(out_dir)
+        out_directory = Path(out_dir).resolve()
         out_directory.mkdir(parents=True, exist_ok=True)
 
-        source_stem = reader.path.stem if reader.path else "evidence"
-        out_file = out_directory / f"{source_stem}_carved_0x{terminal_offset:X}.{p_ext}"
+        raw_stem = reader.path.stem if reader.path else "evidence"
+        source_stem = re.sub(r"[^A-Za-z0-9._-]", "_", raw_stem) or "evidence"
+        out_file = (out_directory / f"{source_stem}_carved_0x{terminal_offset:X}.{p_ext}").resolve()
+        if not out_file.is_relative_to(out_directory) or out_file.is_symlink():
+            return None
 
         with open(out_file, "wb") as f:
             f.write(trailing_bytes)

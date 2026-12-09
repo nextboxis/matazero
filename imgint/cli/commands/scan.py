@@ -6,6 +6,7 @@ from typing import List, Optional
 
 import click
 from rich.console import Console
+from rich.markup import escape as markup_escape
 from rich.table import Table
 from rich.progress import Progress, SpinnerColumn, TextColumn, BarColumn, TaskProgressColumn, TimeRemainingColumn
 
@@ -23,8 +24,8 @@ err_console = Console(stderr=True, highlight=False)
 @click.argument("targets", nargs=-1, required=True, type=click.Path(exists=True))
 @click.option("-o", "--out", "out_dossier", default=None, type=click.Path(), help="Output path for standalone HTML Case Dossier (e.g. case_dossier.html)")
 @click.option("-s", "--scope", "scope_path", default=lambda: os.environ.get("IMGINT_SCOPE"), help="Path to authorization scope JSON")
-@click.option("-a", "--self-audit", is_flag=True, default=True, help="Operate in self-audit mode on personal files without an external scope")
-@click.option("-r", "--recursive", is_flag=True, default=True, help="Recursively search directory targets for images (default: True)")
+@click.option("-a", "--self-audit/--no-self-audit", default=True, help="Operate in self-audit mode on personal files without an external scope (default: True)")
+@click.option("-r", "--recursive/--no-recursive", default=True, help="Recursively search directory targets for images (default: True)")
 @click.option("--glob", "glob_pattern", default=None, help="Glob pattern to filter files (e.g. '*.jpg', '*.png')")
 @click.option("-e", "--ela", is_flag=True, help="Enable Error Level Analysis in Tier 6")
 @click.option("-c", "--carve", is_flag=True, help="Automatically carve trailing archives or payloads")
@@ -74,23 +75,28 @@ def scan(
                 if carve and rec.structural_units:
                     with BoundedReader(p) as reader:
                         PayloadCarver.carve_trailing_payload(reader, rec.structural_units, "./evidence_store/carved")
-                return rec
-            except Exception:
-                return None
+                return rec, None
+            except Exception as e:
+                return None, f"{p.name}: {e}"
 
+        jobs = max(1, min(32, int(jobs)))
         if jobs > 1 and len(resolved_targets) > 1:
             with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as executor:
                 futures = {executor.submit(_process, t): t for t in resolved_targets}
                 for fut in concurrent.futures.as_completed(futures):
-                    rec = fut.result()
+                    rec, err = fut.result()
                     if rec:
                         records.append(rec)
+                    elif err:
+                        err_console.print(f"[yellow][!] Skipped {markup_escape(str(err))}[/yellow]")
                     progress.advance(task)
         else:
             for t in resolved_targets:
-                rec = _process(t)
+                rec, err = _process(t)
                 if rec:
                     records.append(rec)
+                elif err:
+                    err_console.print(f"[yellow][!] Skipped {markup_escape(str(err))}[/yellow]")
                 progress.advance(task)
 
     if not records:
@@ -129,4 +135,4 @@ def scan(
         case_title=case_title,
         output_path=dossier_target,
     )
-    console.print(f"\n[bold green][OK] Interactive Dark-Mode HTML Case Dossier generated:[/bold green] [cyan]{dossier_target}[/cyan]")
+    console.print(f"\n[bold green][OK] Interactive Dark-Mode HTML Case Dossier generated:[/bold green] [cyan]{markup_escape(str(dossier_target))}[/cyan]")

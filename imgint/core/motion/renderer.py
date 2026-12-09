@@ -35,7 +35,7 @@ class MotionPhotoRenderer:
             if info.video_codec_brand:
                 panel_content.append(f"Container Brand:     ", style="dim")
                 panel_content.append(f"{info.video_codec_brand}\n", style="magenta")
-            if info.presentation_timestamp_us:
+            if info.presentation_timestamp_us is not None:
                 panel_content.append(f"Still Keyframe PTS:  ", style="dim")
                 panel_content.append(f"{info.presentation_timestamp_us:,} µs\n", style="cyan")
             if info.carved_path:

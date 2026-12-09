@@ -32,9 +32,9 @@ class OfficePropertiesParser(BlockParser):
         diagnostics: List[Diagnostic] = []
 
         if block.kind == "OFFICE_CORE_PROPERTIES":
-            self._parse_core_xml(block, fields, findings)
+            self._parse_core_xml(block, fields, findings, diagnostics)
         elif block.kind == "OFFICE_APP_PROPERTIES":
-            self._parse_app_xml(block, fields, findings)
+            self._parse_app_xml(block, fields, findings, diagnostics)
         elif block.kind == "OFFICE_SPEAKER_NOTES":
             try:
                 note_text = block.raw_bytes.decode("utf-8", errors="replace").strip()
@@ -51,8 +51,8 @@ class OfficePropertiesParser(BlockParser):
                             length=block.length,
                         )
                     )
-            except Exception:
-                pass
+            except Exception as e:
+                diagnostics.append(Diagnostic(level="warning", message=f"Speaker notes decode error: {e}", source="office_properties_parser", offset=block.offset))
         elif block.kind == "EMBEDDED_IMAGE":
             img_name = block.source_unit or "Embedded Image"
             fields.append(
@@ -76,22 +76,23 @@ class OfficePropertiesParser(BlockParser):
                     from imgint.core.standard.xmp import XmpParser
                     from imgint.core.standard.iptc import IptcParser
 
-                    sub_r = BoundedReader(block.raw_bytes)
-                    sub_det = FormatDetector.detect(sub_r)
-                    if sub_det.is_supported and sub_det.format_name in ("JPEG", "PNG", "TIFF", "WEBP"):
-                        sub_reg = create_default_container_registry()
-                        sub_creader = sub_reg.get_reader(sub_det.format_name)
-                        if sub_creader:
-                            _, sub_blocks, _ = sub_creader.read(sub_r)
-                            parsers = [ExifParser(), XmpParser(), IptcParser()]
-                            for sb in sub_blocks:
-                                for p in parsers:
-                                    if p.handles(sb.kind):
-                                        sub_fields, sub_fnds, _ = p.parse(sb)
-                                        fields.extend(sub_fields)
-                                        findings.extend(sub_fnds)
-                except Exception:
-                    pass
+                    with BoundedReader(block.raw_bytes) as sub_r:
+                        sub_det = FormatDetector.detect(sub_r)
+                        if sub_det.is_supported and sub_det.format_name in ("JPEG", "PNG", "TIFF", "WEBP"):
+                            sub_reg = create_default_container_registry()
+                            sub_creader = sub_reg.get_reader(sub_det.format_name)
+                            if sub_creader:
+                                _, sub_blocks, _ = sub_creader.read(sub_r)
+                                parsers = [ExifParser(), XmpParser(), IptcParser()]
+                                for sb in sub_blocks:
+                                    for p in parsers:
+                                        if p.handles(sb.kind):
+                                            sub_fields, sub_fnds, sub_diags = p.parse(sb)
+                                            fields.extend(sub_fields)
+                                            findings.extend(sub_fnds)
+                                            diagnostics.extend(sub_diags)
+                except Exception as e:
+                    diagnostics.append(Diagnostic(level="warning", message=f"Embedded image parse error ({img_name}): {e}", source="office_properties_parser", offset=block.offset))
 
         return fields, findings, diagnostics
 
@@ -99,11 +100,11 @@ class OfficePropertiesParser(BlockParser):
     def _validate_safe_xml(raw_bytes: bytes) -> None:
         if len(raw_bytes) > 2 * 1024 * 1024:
             raise ValueError("Office XML payload exceeds 2MB safety cap")
-        head_upper = raw_bytes[:4096].decode("utf-8", errors="ignore").upper()
-        if "<!DOCTYPE" in head_upper or "<!ENTITY" in head_upper:
-            raise ValueError("Office XML contains forbidden DTD or ENTITY declarations")
+        normalized_upper = raw_bytes.replace(b"\x00", b"").upper()
+        if any(tok in normalized_upper for tok in (b"<!DOCTYPE", b"<!ENTITY", b"<!ELEMENT", b"<!ATTLIST")):
+            raise ValueError("Office XML contains forbidden DTD or ENTITY declarations (XXE/Billion Laughs protection)")
 
-    def _parse_core_xml(self, block: MetadataBlock, fields: List[Field], findings: List[Finding]) -> None:
+    def _parse_core_xml(self, block: MetadataBlock, fields: List[Field], findings: List[Finding], diagnostics: List[Diagnostic] | None = None) -> None:
         try:
             self._validate_safe_xml(block.raw_bytes)
             root = ET.fromstring(block.raw_bytes)
@@ -149,10 +150,11 @@ class OfficePropertiesParser(BlockParser):
                         provenance=Provenance(source_layer="metadata_block", extractor="office_properties_parser", offset=block.offset),
                     )
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            if diagnostics is not None:
+                diagnostics.append(Diagnostic(level="warning", message=f"Office core.xml parse error: {e}", source="office_properties_parser", offset=block.offset))
 
-    def _parse_app_xml(self, block: MetadataBlock, fields: List[Field], findings: List[Finding]) -> None:
+    def _parse_app_xml(self, block: MetadataBlock, fields: List[Field], findings: List[Finding], diagnostics: List[Diagnostic] | None = None) -> None:
         try:
             self._validate_safe_xml(block.raw_bytes)
             root = ET.fromstring(block.raw_bytes)
@@ -198,5 +200,6 @@ class OfficePropertiesParser(BlockParser):
                         provenance=Provenance(source_layer="metadata_block", extractor="office_properties_parser", offset=block.offset),
                     )
                 )
-        except Exception:
-            pass
+        except Exception as e:
+            if diagnostics is not None:
+                diagnostics.append(Diagnostic(level="warning", message=f"Office app.xml parse error: {e}", source="office_properties_parser", offset=block.offset))

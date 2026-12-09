@@ -225,7 +225,14 @@ class ArtefactExtractor:
             res = SandboxRunner.run_decode_tasks(
                 p,
                 tasks=["crop", "pixel_at_xy"],
-                extra_params={"x": cx, "y": cy, "width": cw, "height": ch, "crop_out_path": str(crop_file)},
+                extra_params={
+                    "x": cx,
+                    "y": cy,
+                    "width": cw,
+                    "height": ch,
+                    "crop_out_path": str(crop_file),
+                    "allowed_output_dir": str(destination),
+                },
             )
             if res.get("success") and "tasks" in res:
                 crop_info = res["tasks"].get("crop", {})

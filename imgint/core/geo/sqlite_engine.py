@@ -12,6 +12,7 @@ import math
 import os
 import sqlite3
 import struct
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -115,20 +116,25 @@ class NaturalEarthDB:
     _db_path: Optional[str] = None
 
     DEFAULT_PATHS = [
-        r"J:\Projects\06_Mata\sqlite\natural_earth_vector.sqlite\packages\natural_earth_vector.sqlite",
-        r"J:\Projects\06_Mata\sqlite\natural_earth_vector.sqlite",
         "sqlite/natural_earth_vector.sqlite/packages/natural_earth_vector.sqlite",
         "sqlite/natural_earth_vector.sqlite",
+        r"J:\Projects\06_Mata\sqlite\natural_earth_vector.sqlite\packages\natural_earth_vector.sqlite",
+        r"J:\Projects\06_Mata\sqlite\natural_earth_vector.sqlite",
     ]
 
     def __init__(self, db_path: Optional[str] = None):
         self.db_path = self._resolve_db_path(db_path)
         self._conn: Optional[sqlite3.Connection] = None
+        self._lock = threading.RLock()
         if self.db_path and os.path.exists(self.db_path) and os.path.isfile(self.db_path):
             try:
-                self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+                uri = f"{Path(self.db_path).resolve().as_uri()}?mode=ro"
+                self._conn = sqlite3.connect(uri, uri=True, check_same_thread=False)
             except Exception:
-                self._conn = None
+                try:
+                    self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+                except Exception:
+                    self._conn = None
 
     @classmethod
     def get_instance(cls, db_path: Optional[str] = None) -> NaturalEarthDB:
@@ -178,18 +184,29 @@ class NaturalEarthDB:
             return None
 
         windows = [1.0, 3.0, 10.0, 45.0]
-        cursor = self._conn.cursor()
-
         best_match: Optional[Tuple[str, str, str, str, float, float, str, int, str, float]] = None
         min_dist = float("inf")
 
         for win in windows:
-            cursor.execute('''
-                SELECT name, nameascii, adm0name, sov0name, adm1name, iso_a2, latitude, longitude, timezone, pop_max, featurecla
-                FROM "ne_10m_populated_places"
-                WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?
-            ''', (lat - win, lat + win, lon - win, lon + win))
-            rows = cursor.fetchall()
+            lon_min = lon - win
+            lon_max = lon + win
+            with self._lock:
+                cursor = self._conn.cursor()
+                if lon_min < -180.0 or lon_max > 180.0:
+                    wrapped_min = ((lon_min + 180.0) % 360.0) - 180.0
+                    wrapped_max = ((lon_max + 180.0) % 360.0) - 180.0
+                    cursor.execute('''
+                        SELECT name, nameascii, adm0name, sov0name, adm1name, iso_a2, latitude, longitude, timezone, pop_max, featurecla
+                        FROM "ne_10m_populated_places"
+                        WHERE latitude BETWEEN ? AND ? AND (longitude >= ? OR longitude <= ?)
+                    ''', (lat - win, lat + win, wrapped_min, wrapped_max))
+                else:
+                    cursor.execute('''
+                        SELECT name, nameascii, adm0name, sov0name, adm1name, iso_a2, latitude, longitude, timezone, pop_max, featurecla
+                        FROM "ne_10m_populated_places"
+                        WHERE latitude BETWEEN ? AND ? AND longitude BETWEEN ? AND ?
+                    ''', (lat - win, lat + win, lon_min, lon_max))
+                rows = cursor.fetchall()
 
             if rows:
                 for r in rows:
@@ -251,12 +268,13 @@ class NaturalEarthDB:
         if not self.is_available or self._conn is None:
             return None
 
-        cursor = self._conn.cursor()
-        cursor.execute('''
-            SELECT name, name_en, iata_code, gps_code, type, GEOMETRY
-            FROM "ne_10m_airports"
-        ''')
-        rows = cursor.fetchall()
+        with self._lock:
+            cursor = self._conn.cursor()
+            cursor.execute('''
+                SELECT name, name_en, iata_code, gps_code, type, GEOMETRY
+                FROM "ne_10m_airports"
+            ''')
+            rows = cursor.fetchall()
 
         best_match: Optional[FacilityMatch] = None
         min_dist = float("inf")
@@ -304,12 +322,13 @@ class NaturalEarthDB:
         if not self.is_available or self._conn is None:
             return None
 
-        cursor = self._conn.cursor()
-        cursor.execute('''
-            SELECT name, featurecla, website, GEOMETRY
-            FROM "ne_10m_ports"
-        ''')
-        rows = cursor.fetchall()
+        with self._lock:
+            cursor = self._conn.cursor()
+            cursor.execute('''
+                SELECT name, featurecla, website, GEOMETRY
+                FROM "ne_10m_ports"
+            ''')
+            rows = cursor.fetchall()
 
         best_match: Optional[FacilityMatch] = None
         min_dist = float("inf")
